@@ -98,6 +98,7 @@ src/                    Frontend React + TypeScript + Tailwind
                         ExecutionModal, ScriptModal, OfflineBanner
   utils/fileSystem.ts   Filtri, calcolo destinazioni, scan, script, ZIP
   types/fileMover.ts    Tipi condivisi
+tests/smoke.test.ts     Regressioni: conflitti, preflight, script, API server
 ```
 
 API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`.
@@ -138,8 +139,9 @@ Requisiti: Node.js ≥ 18. `bun install` funziona come alternativa a `npm instal
 | `npm start` | Produzione senza dipendenze (`server.js` puro) |
 | `npm run build` | Build frontend + rigenera `AVVIA_FILEMOVER.html` (Windows/Mac/Linux) |
 | `npm run lint` | Controllo tipi (`tsc --noEmit`) |
+| `npm test` | Test di regressione (con Node; con Bun usa `bun run test:bun`) |
 
-Variabili d'ambiente (vedi `.env.example`): `PORT` (default 3000), `NODE_ENV` (`production` = serve `dist/`, altrimenti middleware Vite — solo `server.ts`).
+Variabili d'ambiente (vedi `.env.example`): `PORT` (default 3000), `HOST` (default `127.0.0.1`: il server ascolta solo su questo PC; impostalo a `0.0.0.0` solo se ti serve l'accesso dalla rete, autorizzando poi gli host con `FILEMOVER_ALLOWED_HOSTS`), `NODE_ENV` (`production` = serve `dist/`, altrimenti middleware Vite — solo `server.ts`). Le API rifiutano richieste da origini/host non autorizzati e la scansione è limitata a 32 livelli e 50.000 file per sicurezza.
 
 ---
 

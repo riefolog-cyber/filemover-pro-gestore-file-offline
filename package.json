@@ -6,10 +6,12 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.js",
-    "build": "vite build && node -e \"require('fs').copyFileSync('dist/index.html','AVVIA_FILEMOVER.html')\"",
+    "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx tests/smoke.test.ts",
+    "test:bun": "bun tests/smoke.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

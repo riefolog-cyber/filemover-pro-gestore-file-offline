@@ -12,6 +12,11 @@ import {
   FilterSizeUnit,
 } from '../types/fileMover';
 
+/** Un file pianificato è eseguibile solo se conforme, selezionato e non saltato. */
+export function isActionableFile(file: FileItem): boolean {
+  return file.matchesFilter && file.selectedForAction && !file.willSkip;
+}
+
 export function formatBytes(bytes: number, decimals = 1): string {
   if (bytes === 0) return '0 B';
   if (!bytes || isNaN(bytes)) return '0 B';
@@ -286,9 +291,12 @@ export function evaluateFileFilter(
 }
 
 /**
- * Calculates the exact destination path based on organization strategy and checks for collisions
+ * Percorso relativo "di base" di un file nella destinazione, prima di qualsiasi
+ * risoluzione di conflitto. È la chiave stabile usata dal preflight: se il nome
+ * finale diventa "file (1).pdf", dobbiamo comunque ricordarci che "file.pdf"
+ * era già occupato sul disco.
  */
-export function calculateDestination(
+export function calculateBaseDestination(
   file: {
     name: string;
     extension: string;
@@ -296,9 +304,8 @@ export function calculateDestination(
     lastModified: number;
   },
   destFolderName: string,
-  settings: DestinationSettings,
-  existingPaths: Set<string>
-): { destinationPath: string; fileName: string; hasConflict: boolean; willSkip: boolean } {
+  settings: DestinationSettings
+): { relativePath: string; destinationPath: string; fileName: string } {
   const cleanDest = (destFolderName || 'Destinazione').trim().replace(/\\/g, '/').replace(/\/+$/, '');
   const cleanName = file.name;
   let subfolder = '';
@@ -334,39 +341,107 @@ export function calculateDestination(
     }
   }
 
-  const destFolderRelative = subfolder ? `${cleanDest}/${subfolder}` : cleanDest;
-  let tentativePath = `${destFolderRelative}/${cleanName}`;
-  let finalFileName = cleanName;
-  const hasConflict = existingPaths.has(tentativePath.toLowerCase());
+  const relativePath = subfolder ? `${subfolder}/${cleanName}` : cleanName;
+  return {
+    relativePath,
+    destinationPath: `${cleanDest}/${relativePath}`,
+    fileName: cleanName,
+  };
+}
+
+/**
+ * Calculates the exact destination path based on organization strategy and checks for collisions.
+ * `existingPaths` contains relative paths (lowercased) already occupied — both on disk
+ * (from preflight) and by earlier files in the same operation.
+ */
+export function calculateDestination(
+  file: {
+    name: string;
+    extension: string;
+    relativePath: string;
+    lastModified: number;
+  },
+  destFolderName: string,
+  settings: DestinationSettings,
+  existingPaths: Set<string>
+): { destinationPath: string; fileName: string; hasConflict: boolean; willSkip: boolean } {
+  const cleanDest = (destFolderName || 'Destinazione').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const base = calculateBaseDestination(file, destFolderName, settings);
+
+  let relativePath = base.relativePath;
+  let finalFileName = base.fileName;
+  const hasConflict = existingPaths.has(relativePath.toLowerCase());
   let willSkip = false;
 
   if (hasConflict) {
     if (settings.conflictResolution === 'rename') {
-      const dotIndex = cleanName.lastIndexOf('.');
-      const baseName = dotIndex > 0 ? cleanName.substring(0, dotIndex) : cleanName;
-      const ext = dotIndex > 0 ? cleanName.substring(dotIndex) : '';
+      const dotIndex = base.fileName.lastIndexOf('.');
+      const baseName = dotIndex > 0 ? base.fileName.substring(0, dotIndex) : base.fileName;
+      const ext = dotIndex > 0 ? base.fileName.substring(dotIndex) : '';
 
       let counter = 1;
-      while (existingPaths.has(`${destFolderRelative}/${baseName} (${counter})${ext}`.toLowerCase())) {
+      while (existingPaths.has(`${baseName} (${counter})${ext}`.toLowerCase())) {
         counter++;
       }
       finalFileName = `${baseName} (${counter})${ext}`;
-      tentativePath = `${destFolderRelative}/${finalFileName}`;
+      const subfolder = relativePath.includes('/')
+        ? relativePath.substring(0, relativePath.lastIndexOf('/'))
+        : '';
+      relativePath = subfolder ? `${subfolder}/${finalFileName}` : finalFileName;
     } else if (settings.conflictResolution === 'skip') {
       willSkip = true;
     }
   }
 
   if (!willSkip) {
-    existingPaths.add(tentativePath.toLowerCase());
+    existingPaths.add(relativePath.toLowerCase());
   }
 
   return {
-    destinationPath: tentativePath,
+    destinationPath: `${cleanDest}/${relativePath}`,
     fileName: finalFileName,
     hasConflict,
     willSkip,
   };
+}
+
+/**
+ * Path da verificare in preflight: nomi base più alcuni candidati "(n)".
+ * Serve perché l'anteprima deve mostrare il nome FINALE: se "A.pdf" e
+ * "A (1).pdf" esistono già, il server sceglierà "A (2).pdf" e l'anteprima
+ * deve sapere anche che "(1)" era occupato.
+ */
+export function plannedPreflightPaths(
+  baseRelativePaths: string[],
+  conflictResolution: ConflictResolution,
+  maxPaths = 20000,
+  renameCandidates = 5
+): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    const key = p.toLowerCase();
+    if (seen.has(key) || paths.length >= maxPaths) return;
+    seen.add(key);
+    paths.push(p);
+  };
+
+  for (const p of baseRelativePaths) add(p);
+  if (conflictResolution !== 'rename') return paths;
+
+  for (const p of baseRelativePaths) {
+    const slash = p.lastIndexOf('/');
+    const dir = slash >= 0 ? p.slice(0, slash + 1) : '';
+    const name = slash >= 0 ? p.slice(slash + 1) : p;
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    for (let n = 1; n <= renameCandidates; n++) {
+      add(`${dir}${base} (${n})${ext}`);
+    }
+    if (paths.length >= maxPaths) break;
+  }
+  return paths;
 }
 
 /**
@@ -501,11 +576,13 @@ export function generatePowerShellScript(
 ): string {
   const isMove = settings.operation === 'move';
   const verbCmd = isMove ? 'Move-Item' : 'Copy-Item';
+  const conflictMode = settings.conflictResolution;
 
   const lines = [
     `# =================================================================`,
     `# FileMover Pro - Script di Esecuzione Locale PowerShell`,
     `# Operazione: ${isMove ? 'SPOSTAMENTO' : 'COPIA'}`,
+    `# Conflitti: ${conflictMode}`,
     `# Totale file: ${files.length}`,
     `# Generato il: ${new Date().toLocaleString('it-IT')}`,
     `# Funziona 100% offline - Nessuna connessione a internet richiesta`,
@@ -513,6 +590,20 @@ export function generatePowerShellScript(
     `$ErrorActionPreference = "Continue"`,
     `$PSScriptRoot = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition`,
     `Set-Location -Path $PSScriptRoot`,
+    ``,
+    `# Rispetta la strategia di conflitto scelta nell'anteprima`,
+    `function Get-FreeTarget {`,
+    `  param([string]$Path, [string]$Mode)`,
+    `  if ($Mode -eq 'skip' -and (Test-Path -LiteralPath $Path)) { return $null }`,
+    `  if ($Mode -eq 'overwrite' -or !(Test-Path -LiteralPath $Path)) { return $Path }`,
+    `  $dir = Split-Path -Parent -Path $Path`,
+    `  $leaf = Split-Path -Leaf -Path $Path`,
+    `  $ext = [System.IO.Path]::GetExtension($leaf)`,
+    `  $base = $leaf.Substring(0, $leaf.Length - $ext.Length)`,
+    `  $n = 1`,
+    `  while (Test-Path -LiteralPath (Join-Path $dir "$base ($n)$ext")) { $n++ }`,
+    `  return (Join-Path $dir "$base ($n)$ext")`,
+    `}`,
     ``,
     `Write-Host "Avvio operazione su ${files.length} file..." -ForegroundColor Cyan`,
     ``,
@@ -525,14 +616,17 @@ export function generatePowerShellScript(
     const srcRoot = psQuote(sourceFolderName);
     const displayName = psQuote(file.name);
 
-    lines.push(`# [${index + 1}/${files.length}] ${file.name}`);
+    lines.push(`# [${index + 1}/${files.length}] ${file.name.replace(/[\r\n]+/g, ' ')}`);
     lines.push(`$Src = if ([System.IO.Path]::IsPathRooted("${srcRoot}\\${srcRelative}")) { "${srcRoot}\\${srcRelative}" } else { Join-Path $PSScriptRoot "${srcRoot}\\${srcRelative}" }`);
     lines.push(`$TargetDir = if ([System.IO.Path]::IsPathRooted("${destDir}")) { "${destDir}" } else { Join-Path $PSScriptRoot "${destDir}" }`);
     lines.push(`$TargetFile = if ([System.IO.Path]::IsPathRooted("${destRelative}")) { "${destRelative}" } else { Join-Path $PSScriptRoot "${destRelative}" }`);
     lines.push(`if (!(Test-Path -LiteralPath $TargetDir)) { New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null }`);
-    lines.push(`if (Test-Path -LiteralPath $Src) {`);
-    lines.push(`    ${verbCmd} -LiteralPath $Src -Destination $TargetFile -Force`);
-    lines.push(`    Write-Host "[OK] ${displayName} -> $TargetFile" -ForegroundColor Green`);
+    lines.push(`$Final = Get-FreeTarget -Path $TargetFile -Mode '${conflictMode}'`);
+    lines.push(`if ($null -eq $Final) {`);
+    lines.push(`    Write-Host "[SKIP] ${displayName} (già presente)" -ForegroundColor Yellow`);
+    lines.push(`} elseif (Test-Path -LiteralPath $Src) {`);
+    lines.push(`    ${verbCmd} -LiteralPath $Src -Destination $Final -Force`);
+    lines.push(`    Write-Host "[OK] ${displayName} -> $Final" -ForegroundColor Green`);
     lines.push(`} else {`);
     lines.push(`    Write-Host "[AVVISO] File origine non trovato: $Src" -ForegroundColor Yellow`);
     lines.push(`}`);
@@ -553,18 +647,37 @@ export function generateBashScript(
 ): string {
   const isMove = settings.operation === 'move';
   const verbCmd = isMove ? 'mv -f' : 'cp -f';
+  const conflictMode = settings.conflictResolution;
 
   const lines = [
     `#!/usr/bin/env bash`,
     `# =================================================================`,
     `# FileMover Pro - Script di Esecuzione Locale Bash (macOS / Linux)`,
     `# Operazione: ${isMove ? 'SPOSTAMENTO' : 'COPIA'}`,
+    `# Conflitti: ${conflictMode}`,
     `# Totale file: ${files.length}`,
     `# Generato il: ${new Date().toLocaleString('it-IT')}`,
     `# =================================================================`,
     `set -e`,
     `SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"`,
     `cd "$SCRIPT_DIR"`,
+    ``,
+    `# Rispetta la strategia di conflitto scelta nell'anteprima`,
+    `resolve_target() {`,
+    `  local p="$1" mode="$2"`,
+    `  if [ "$mode" = "skip" ] && [ -e "$p" ]; then printf ''; return; fi`,
+    `  if [ "$mode" = "overwrite" ] || [ ! -e "$p" ]; then printf '%s' "$p"; return; fi`,
+    `  local dir leaf ext base n=1`,
+    `  dir=$(dirname "$p")`,
+    `  leaf=$(basename "$p")`,
+    `  case "$leaf" in`,
+    `    *.*) ext=".\${leaf##*.}"; base="\${leaf%.*}";;`,
+    `    *) ext=""; base="$leaf";;`,
+    `  esac`,
+    `  while [ -e "$dir/$base ($n)$ext" ]; do n=$((n + 1)); done`,
+    `  printf '%s' "$dir/$base ($n)$ext"`,
+    `}`,
+    ``,
     `echo "Avvio operazione su ${files.length} file..."`,
     ``,
   ];
@@ -579,12 +692,15 @@ export function generateBashScript(
     // Su macOS/Linux un nome file puo' contenere a capo: nel commento va appiattito
     lines.push(`# [${index + 1}/${files.length}] ${file.name.replace(/[\r\n]+/g, ' ')}`);
     lines.push(`mkdir -p "${destDir}"`);
-    lines.push(`if [ -f "${srcRoot}/${srcRelative}" ]; then`);
-    lines.push(`  ${verbCmd} "${srcRoot}/${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo "[OK] ${displayName} -> ${destRelative}"`);
+    lines.push(`final=$(resolve_target "${destRelative}" "${conflictMode}")`);
+    lines.push(`if [ -z "$final" ]; then`);
+    lines.push(`  echo "[SKIP] ${displayName} (già presente)"`);
+    lines.push(`elif [ -f "${srcRoot}/${srcRelative}" ]; then`);
+    lines.push(`  ${verbCmd} "${srcRoot}/${srcRelative}" "$final"`);
+    lines.push(`  echo "[OK] ${displayName} -> $final"`);
     lines.push(`elif [ -f "${srcRelative}" ]; then`);
-    lines.push(`  ${verbCmd} "${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo "[OK] ${displayName} -> ${destRelative}"`);
+    lines.push(`  ${verbCmd} "${srcRelative}" "$final"`);
+    lines.push(`  echo "[OK] ${displayName} -> $final"`);
     lines.push(`else`);
     lines.push(`  echo "[AVVISO] File origine non trovato: ${srcRoot}/${srcRelative}"`);
     lines.push(`fi`);
@@ -605,6 +721,7 @@ export function generateBatchScript(
 ): string {
   const isMove = settings.operation === 'move';
   const verbCmd = isMove ? 'move /Y' : 'copy /Y';
+  const conflictMode = settings.conflictResolution;
 
   const lines = [
     `@echo off`,
@@ -612,11 +729,36 @@ export function generateBatchScript(
     `REM =================================================================`,
     `REM FileMover Pro - Script Batch Windows (.bat)`,
     `REM Operazione: ${isMove ? 'SPOSTAMENTO' : 'COPIA'}`,
+    `REM Conflitti: ${conflictMode}`,
     `REM Totale file: ${files.length}`,
     `REM =================================================================`,
     `cd /d "%~dp0"`,
     `echo Avvio operazione su ${files.length} file...`,
     `echo.`,
+    `goto :FM_MAIN`,
+    ``,
+    `REM Rispetta la strategia di conflitto scelta nell'anteprima`,
+    `:FM_RESOLVE`,
+    `set "FM_PATH=%~1"`,
+    `set "FM_MODE=%~2"`,
+    `set "FM_RESULT="`,
+    `if "%FM_MODE%"=="skip" if exist "%FM_PATH%" goto :eof`,
+    `if "%FM_MODE%"=="overwrite" goto :FM_RESULT_SET`,
+    `if not exist "%FM_PATH%" goto :FM_RESULT_SET`,
+    `for %%F in ("%FM_PATH%") do set "FM_DIR=%%~dpF" & set "FM_BASE=%%~nF" & set "FM_EXT=%%~xF"`,
+    `set /a FM_N=1`,
+    `:FM_RENAME_LOOP`,
+    `if exist "%FM_DIR%%FM_BASE% (%FM_N%)%FM_EXT%" goto :FM_RENAME_NEXT`,
+    `set "FM_RESULT=%FM_DIR%%FM_BASE% (%FM_N%)%FM_EXT%"`,
+    `goto :eof`,
+    `:FM_RENAME_NEXT`,
+    `set /a FM_N+=1`,
+    `goto :FM_RENAME_LOOP`,
+    `:FM_RESULT_SET`,
+    `set "FM_RESULT=%FM_PATH%"`,
+    `goto :eof`,
+    ``,
+    `:FM_MAIN`,
   ];
 
   files.forEach((file, index) => {
@@ -624,25 +766,35 @@ export function generateBatchScript(
     const destRelative = batQuote(toWinPath(file.calculatedDestination));
     const destDir = batQuote(toWinPath(getScriptDestDir(file.calculatedDestination)));
     const srcRoot = batQuote(sourceFolderName);
-    const displayName = batQuote(file.name);
+    const displayName = batQuote(file.name.replace(/[\r\n]+/g, ' '));
 
-    lines.push(`REM [${index + 1}/${files.length}] ${file.name}`);
-    lines.push(`if not exist "${destDir}" mkdir "${destDir}"`);
-    lines.push(`if exist "${srcRoot}\\${srcRelative}" (`);
-    lines.push(`  ${verbCmd} "${srcRoot}\\${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo [OK] "${displayName}"`);
-    lines.push(`) else if exist "${srcRelative}" (`);
-    lines.push(`  ${verbCmd} "${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo [OK] "${displayName}"`);
-    lines.push(`) else (`);
-    lines.push(`  echo [AVVISO] Non trovato: "${srcRoot}\\${srcRelative}"`);
-    lines.push(`)`);
+    lines.push(`REM [${index + 1}/${files.length}] ${file.name.replace(/[\r\n]+/g, ' ')}`);
+    lines.push(`set "FM_SRC=${srcRoot}\\${srcRelative}"`);
+    lines.push(`set "FM_TARGET=${destRelative}"`);
+    lines.push(`set "FM_DESTDIR=${destDir}"`);
+    lines.push(`if not exist "%FM_DESTDIR%" mkdir "%FM_DESTDIR%"`);
+    lines.push(`call :FM_RESOLVE "%FM_TARGET%" "${conflictMode}"`);
+    lines.push(`set "FM_FINAL=%FM_RESULT%"`);
+    // Niente blocchi ( ... ) else ( ... ): un nome con parentesi come
+    // "file (1).pdf" chiude il blocco in anticipo per il parser di cmd.exe.
+    lines.push(`if not defined FM_FINAL goto :FM_SKIP_${index}`);
+    lines.push(`if not exist "%FM_SRC%" goto :FM_MISS_${index}`);
+    lines.push(`${verbCmd} "%FM_SRC%" "%FM_FINAL%"`);
+    lines.push(`echo [OK] "${displayName}"`);
+    lines.push(`goto :FM_DONE_${index}`);
+    lines.push(`:FM_SKIP_${index}`);
+    lines.push(`echo [SKIP] "${displayName}" (gia presente)`);
+    lines.push(`goto :FM_DONE_${index}`);
+    lines.push(`:FM_MISS_${index}`);
+    lines.push(`echo [AVVISO] Non trovato: "%FM_SRC%"`);
+    lines.push(`:FM_DONE_${index}`);
     lines.push(``);
   });
 
   lines.push(`echo.`);
   lines.push(`echo Operazione completata con successo!`);
   lines.push(`pause`);
+  lines.push(`exit /b 0`);
   return lines.join('\r\n');
 }
 
@@ -708,6 +860,42 @@ export async function getOrCreateDirectoryHandle(
     currentHandle = await currentHandle.getDirectoryHandle(part, { create: true });
   }
   return currentHandle;
+}
+
+/**
+ * Preflight per la modalità nativa: quali destinazioni pianificate esistono già
+ * sul disco? Naviga gli handle senza creare cartelle (create: false).
+ */
+export async function findExistingNativeDestinations(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePaths: string[]
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  // Un numero elevato di file può bloccare l'UI: il controllo resta best-effort.
+  for (const rel of relativePaths.slice(0, 5000)) {
+    const parts = normalizeToPosix(rel).split('/').filter(Boolean);
+    const name = parts.pop();
+    if (!name) continue;
+
+    let current = rootHandle;
+    let reachable = true;
+    for (const part of parts) {
+      try {
+        current = await current.getDirectoryHandle(part, { create: false });
+      } catch {
+        reachable = false;
+        break;
+      }
+    }
+    if (!reachable) continue;
+    try {
+      await current.getFileHandle(name);
+      found.add(rel.toLowerCase());
+    } catch {
+      // Non presente: nessun conflitto.
+    }
+  }
+  return found;
 }
 
 /**

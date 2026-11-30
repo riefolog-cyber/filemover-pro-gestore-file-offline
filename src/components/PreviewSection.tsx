@@ -25,7 +25,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { DestinationSettings, FileItem } from '../types/fileMover';
-import { formatBytes, formatDate } from '../utils/fileSystem';
+import { formatBytes, formatDate, isActionableFile } from '../utils/fileSystem';
 
 interface PreviewSectionProps {
   files: FileItem[];
@@ -96,9 +96,13 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
     );
   }, [tab, files, matchedFiles, excludedFiles, searchQuery]);
 
-  // Selected for execution count
+  // Selected for execution count (i file che saranno saltati non si contano)
   const filesToMove = useMemo(
-    () => matchedFiles.filter((f) => f.selectedForAction),
+    () => matchedFiles.filter(isActionableFile),
+    [matchedFiles]
+  );
+  const skippedSelectedCount = useMemo(
+    () => matchedFiles.filter((f) => f.selectedForAction && f.willSkip).length,
     [matchedFiles]
   );
 
@@ -147,7 +151,11 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
       return;
     }
     if (filesToMove.length === 0) {
-      setActionAlert('Tutti i file conformi risultano deselezionati. Seleziona almeno una casella nell\'anteprima.');
+      setActionAlert(
+        skippedSelectedCount > 0
+          ? `I ${skippedSelectedCount} file selezionati saranno saltati perché esistono già nella destinazione. Scegli "Rinomina" o "Sovrascrivi" per procedere.`
+          : 'Tutti i file conformi risultano deselezionati. Seleziona almeno una casella nell\'anteprima.'
+      );
       return;
     }
     if (!destFolderName.trim()) {

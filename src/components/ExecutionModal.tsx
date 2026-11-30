@@ -51,7 +51,13 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
     const headers = ['Data/Ora', 'Nome File', 'Origine', 'Destinazione', 'Azione', 'Esito', 'Dettagli'];
     // I campi possono contenere virgole, virgolette e ritorni a capo:
     // vanno racchiusi tra virgolette con quelle interne raddoppiate.
-    const csvCell = (value: string) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    // Un nome file che inizia con = + - @ verrebbe eseguito come formula da
+    // Excel (CSV injection): lo si neutralizza con un apostrofo prefisso.
+    const csvCell = (value: string) => {
+      const raw = String(value ?? '');
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = progress.logs.map((l) =>
       [l.timestamp, l.fileName, l.sourcePath, l.destPath, l.action, l.status, l.message].map(csvCell)
     );

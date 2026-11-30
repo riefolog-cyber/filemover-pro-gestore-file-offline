@@ -1,0 +1,424 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Test di regressione senza dipendenze extra: `npm test` (tsx).
+ * Copre la logica di conflitto condivisa e le garanzie di sicurezza del server.
+ */
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  calculateBaseDestination,
+  calculateDestination,
+  generateBashScript,
+  generateBatchScript,
+  generatePowerShellScript,
+  isActionableFile,
+  plannedPreflightPaths,
+} from '../src/utils/fileSystem';
+import type { DestinationSettings, FileItem, FolderDestination, FolderSource } from '../src/types/fileMover';
+import {
+  NESTED_FOLDER_MESSAGE,
+  NATIVE_SOURCE_SERVER_DEST_MESSAGE,
+  SAME_FOLDER_MESSAGE,
+  SERVER_SOURCE_NATIVE_DEST_MESSAGE,
+  WEBKIT_MOVE_MESSAGE,
+  folderRelation,
+  resolveExecutionPlan,
+} from '../src/utils/executionMode';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+let passed = 0;
+let failed = 0;
+
+function test(name: string, fn: () => void | Promise<void>) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => {
+      passed++;
+      console.log(`PASS ${name}`);
+    })
+    .catch((err) => {
+      failed++;
+      console.error(`FAIL ${name} :: ${err instanceof Error ? err.message : String(err)}`);
+    });
+}
+
+const settings: DestinationSettings = {
+  operation: 'move',
+  strategy: 'flatten',
+  customSubfolderName: '',
+  conflictResolution: 'rename',
+};
+const file = {
+  name: 'fattura.pdf',
+  extension: '.pdf',
+  relativePath: 'fattura.pdf',
+  lastModified: Date.now(),
+};
+
+async function clientTests() {
+  await test('percorso base stabile prima dei conflitti', () => {
+    assert.equal(calculateBaseDestination(file, 'Dest', settings).relativePath, 'fattura.pdf');
+  });
+
+  await test('conflitti su disco (anche "(1)") -> nome finale "(2)"', () => {
+    const taken = new Set(['fattura.pdf', 'fattura (1).pdf']);
+    const result = calculateDestination(file, 'Dest', settings, taken);
+    assert.equal(result.fileName, 'fattura (2).pdf');
+    assert.equal(result.destinationPath, 'Dest/fattura (2).pdf');
+    assert.equal(result.hasConflict, true);
+  });
+
+  await test('skip e overwrite rispettano la strategia', () => {
+    const skip = calculateDestination(file, 'Dest', { ...settings, conflictResolution: 'skip' }, new Set(['fattura.pdf']));
+    assert.equal(skip.willSkip, true);
+    const overwrite = calculateDestination(file, 'Dest', { ...settings, conflictResolution: 'overwrite' }, new Set(['fattura.pdf']));
+    assert.equal(overwrite.fileName, 'fattura.pdf');
+    assert.equal(overwrite.hasConflict, true);
+  });
+
+  await test('preflight include i candidati di rinomina e rispetta il limite', () => {
+    const paths = plannedPreflightPaths(['a.pdf'], 'rename', 3, 5);
+    assert.deepEqual(paths, ['a.pdf', 'a (1).pdf', 'a (2).pdf']);
+    assert.deepEqual(plannedPreflightPaths(['a.pdf'], 'skip', 100, 5), ['a.pdf']);
+  });
+
+  await test('file saltati non sono eseguibili', () => {
+    const base = { ...file, selectedForAction: true, matchesFilter: true } as FileItem;
+    assert.equal(isActionableFile(base), true);
+    assert.equal(isActionableFile({ ...base, selectedForAction: false }), false);
+    assert.equal(isActionableFile({ ...base, matchesFilter: false }), false);
+    assert.equal(isActionableFile({ ...base, willSkip: true }), false);
+  });
+
+  await test('script generati applicano la strategia di conflitto', () => {
+    const item = {
+      ...file, id: 'x', size: 3, depth: 0,
+      calculatedDestination: 'Dest/fattura.pdf', calculatedFilename: 'fattura.pdf',
+      selectedForAction: true, matchesFilter: true, matchedRules: [], unmatchedRules: [],
+    } as FileItem;
+    const ps = generatePowerShellScript([item], 'Origine', settings);
+    assert.match(ps, /function Get-FreeTarget/);
+    assert.match(ps, /-Mode 'rename'/);
+    const sh = generateBashScript([item], 'Origine', settings);
+    assert.match(sh, /resolve_target\(\)/);
+    assert.match(sh, /\$\{leaf##\*\.\}/);
+    const bat = generateBatchScript([item], 'Origine', { ...settings, conflictResolution: 'skip' });
+    assert.match(bat, /:FM_RESOLVE/);
+    assert.match(bat, /"skip"/);
+  });
+
+  const serverSource: FolderSource = {
+    name: 'Foto',
+    type: 'server',
+    fullPath: 'C:\\Users\\me\\Foto',
+    totalFiles: 1,
+    totalSize: 10,
+  };
+  const serverDest: FolderDestination = {
+    name: 'Archivio',
+    type: 'server',
+    fullPath: 'C:\\Users\\me\\Archivio',
+  };
+  const nativeDest: FolderDestination = {
+    name: 'Archivio',
+    type: 'native',
+    handle: {} as FileSystemDirectoryHandle,
+  };
+
+  await test('piano: server + server resta sul server', () => {
+    const plan = resolveExecutionPlan({
+      source: serverSource,
+      destination: serverDest,
+      operation: 'move',
+      serverConnected: true,
+    });
+    assert.equal(plan.mode, 'server');
+    assert.equal(plan.issue, null);
+  });
+
+  await test('piano: stessa cartella e annidamento bloccati', () => {
+    const same = resolveExecutionPlan({
+      source: serverSource,
+      destination: { name: 'Foto', type: 'server', fullPath: 'C:\\Users\\me\\Foto' },
+      operation: 'move',
+      serverConnected: true,
+    });
+    assert.equal(same.issue, SAME_FOLDER_MESSAGE);
+
+    const nested = resolveExecutionPlan({
+      source: serverSource,
+      destination: { name: 'Archivio', type: 'server', fullPath: 'C:\\Users\\me\\Foto\\Archivio' },
+      operation: 'move',
+      serverConnected: true,
+    });
+    assert.equal(nested.issue, NESTED_FOLDER_MESSAGE);
+    assert.equal(folderRelation('/a/b', '/a/b/c'), 'nested');
+    assert.equal(folderRelation('/a/b', '/a/c'), 'separate');
+  });
+
+  await test('piano: origine server + destinazione browser bloccata', () => {
+    const plan = resolveExecutionPlan({
+      source: serverSource,
+      destination: nativeDest,
+      operation: 'copy',
+      serverConnected: true,
+    });
+    assert.equal(plan.mode, 'none');
+    assert.equal(plan.issue, SERVER_SOURCE_NATIVE_DEST_MESSAGE);
+  });
+
+  await test('piano: spostamento da origine webkit senza handle bloccato, copia no', () => {
+    const webkit: FolderSource = { name: 'Foto', type: 'webkit', totalFiles: 1, totalSize: 10 };
+    const move = resolveExecutionPlan({
+      source: webkit,
+      destination: nativeDest,
+      operation: 'move',
+      serverConnected: false,
+    });
+    assert.equal(move.issue, WEBKIT_MOVE_MESSAGE);
+
+    const copy = resolveExecutionPlan({
+      source: webkit,
+      destination: nativeDest,
+      operation: 'copy',
+      serverConnected: false,
+    });
+    assert.equal(copy.mode, 'native');
+    assert.equal(copy.issue, null);
+  });
+
+  await test('piano: origine browser + destinazione su percorso server bloccata', () => {
+    const native: FolderSource = { name: 'Foto', type: 'native', totalFiles: 1, totalSize: 10 };
+    const plan = resolveExecutionPlan({
+      source: native,
+      destination: serverDest,
+      operation: 'copy',
+      serverConnected: true,
+    });
+    assert.equal(plan.issue, NATIVE_SOURCE_SERVER_DEST_MESSAGE);
+  });
+}
+
+/** Esegue davvero gli script generati: i match di stringa non bastano. */
+async function generatedScriptTests() {
+  const item = {
+    ...file, id: 'x', size: 3, depth: 0,
+    calculatedDestination: 'Dest/fattura.pdf', calculatedFilename: 'fattura.pdf',
+    selectedForAction: true, matchesFilter: true, matchedRules: [], unmatchedRules: [],
+  } as FileItem;
+
+  const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
+  const bashCmd = process.platform === 'win32'
+    ? (fs.existsSync(gitBash) ? gitBash : null)
+    : 'bash';
+
+  for (const mode of ['rename', 'skip', 'overwrite'] as const) {
+    await test(`script Bash esegue correttamente la modalità ${mode}`, () => {
+      if (!bashCmd) return; // nessun bash utilizzabile (es. solo stub WSL senza distro)
+      const cfg = { ...settings, operation: 'copy' as const, conflictResolution: mode };
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fm-bash-test-'));
+      try {
+        fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'Dest'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'src', file.name), 'new');
+        fs.writeFileSync(path.join(tmp, 'Dest', file.name), 'old');
+        fs.writeFileSync(path.join(tmp, 'Dest', 'fattura (1).pdf'), 'old1');
+        const script = generateBashScript([item], 'src', cfg);
+        const scriptPath = path.join(tmp, 'run.sh');
+        fs.writeFileSync(scriptPath, script);
+        const posixScript = `/${scriptPath.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase())}`;
+        const run = spawnSync(bashCmd, [posixScript], { cwd: tmp, encoding: 'utf8' });
+        assert.equal(run.status, 0, run.stderr);
+        const expected = mode === 'rename' ? 'fattura (2).pdf' : file.name;
+        assert.equal(fs.readFileSync(path.join(tmp, 'Dest', expected), 'utf8'), mode === 'skip' ? 'old' : 'new');
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    await test(`script PowerShell esegue correttamente la modalità ${mode}`, () => {
+      if (process.platform !== 'win32') return;
+      const cfg = { ...settings, operation: 'copy' as const, conflictResolution: mode };
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fm-ps-test-'));
+      try {
+        fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'Dest'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'src', file.name), 'new');
+        fs.writeFileSync(path.join(tmp, 'Dest', file.name), 'old');
+        fs.writeFileSync(path.join(tmp, 'Dest', 'fattura (1).pdf'), 'old1');
+        const script = generatePowerShellScript([item], 'src', cfg);
+        const scriptPath = path.join(tmp, 'run.ps1');
+        fs.writeFileSync(scriptPath, script, 'utf8'); // identico al download dell'app
+        const run = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+          cwd: tmp, encoding: 'utf8',
+        });
+        assert.equal(run.status, 0, run.stderr);
+        const expected = mode === 'rename' ? 'fattura (2).pdf' : file.name;
+        assert.equal(fs.readFileSync(path.join(tmp, 'Dest', expected), 'utf8'), mode === 'skip' ? 'old' : 'new');
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    await test(`script Batch esegue correttamente la modalità ${mode}`, () => {
+      if (process.platform !== 'win32') return;
+      const cfg = { ...settings, operation: 'copy' as const, conflictResolution: mode };
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fm-bat-test-'));
+      try {
+        fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'Dest'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'src', file.name), 'new');
+        fs.writeFileSync(path.join(tmp, 'Dest', file.name), 'old');
+        fs.writeFileSync(path.join(tmp, 'Dest', 'fattura (1).pdf'), 'old1');
+        const script = generateBatchScript([item], 'src', cfg);
+        const scriptPath = path.join(tmp, 'run.bat');
+        fs.writeFileSync(scriptPath, script);
+        const run = spawnSync('cmd.exe', ['/c', scriptPath], { cwd: tmp, encoding: 'utf8' });
+        assert.equal(run.status, 0, run.stderr);
+        // Il nome con parentesi non deve far eseguire rami multipli (bug storico)
+        assert.doesNotMatch(run.stdout || '', /\[AVVISO\]/);
+        const expected = mode === 'rename' ? 'fattura (2).pdf' : file.name;
+        assert.equal(fs.readFileSync(path.join(tmp, 'Dest', expected), 'utf8'), mode === 'skip' ? 'old' : 'new');
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+async function serverTests() {
+  const port = 39000 + Math.floor(Math.random() * 1000);
+  const base = `http://127.0.0.1:${port}`;
+  const server = spawn(process.execPath, [path.join(root, 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  server.stdout.on('data', (d) => (output += d));
+  server.stderr.on('data', (d) => (output += d));
+
+  const post = (url: string, body: unknown, headers: Record<string, string> = {}) =>
+    fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  try {
+    let ready = false;
+    for (let i = 0; i < 40; i++) {
+      try {
+        if ((await fetch(`${base}/api/status`)).ok) { ready = true; break; }
+      } catch {}
+      await sleep(100);
+    }
+    await test('server avviato esclusivamente su loopback', () => {
+      assert.equal(ready, true, output.trim());
+    });
+
+    await test('URL malformato non uccide il server', async () => {
+      const raw = await new Promise<string>((resolve) => {
+        const socket = net.connect(port, '127.0.0.1', () => {
+          socket.write(`GET http://[ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+        });
+        let data = '';
+        socket.on('data', (d) => (data += d));
+        socket.on('close', () => resolve(data));
+        socket.on('error', () => resolve(data));
+        setTimeout(() => {
+          socket.destroy();
+          resolve(data);
+        }, 2000);
+      });
+      assert.match(raw, /^HTTP\/1\.1 400/);
+      assert.equal((await fetch(`${base}/api/status`)).ok, true);
+    });
+
+    await test('Origin estraneo e Host rebinding respinti', async () => {
+      const badOrigin = await post(`${base}/api/execute`, {}, { Origin: 'http://evil.example' });
+      assert.equal(badOrigin.status, 403);
+      const rebinding = await fetch(`${base}/api/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Host: 'evil.example', Origin: 'http://evil.example' },
+        body: '{}',
+      });
+      assert.equal(rebinding.status, 403);
+    });
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fm-test-'));
+    const src = path.join(tmp, 'src');
+    const dst = path.join(tmp, 'dst');
+    const deep = path.join(src, 'a', 'b', 'c');
+    fs.mkdirSync(deep, { recursive: true });
+    fs.writeFileSync(path.join(src, 'root.txt'), 'root');
+    fs.writeFileSync(path.join(deep, 'deep.txt'), 'deep');
+
+    await test('scan rispetta maxDepth', async () => {
+      const all = await (await post(`${base}/api/scan`, { folderPath: src })).json();
+      assert.equal(all.totalFiles, 2);
+      assert.equal(all.truncated, false);
+      const limited = await (await post(`${base}/api/scan`, { folderPath: src, maxDepth: 1 })).json();
+      assert.equal(limited.totalFiles, 1);
+    });
+
+    await test('conflitto risolto con suffisso progressivo', async () => {
+      const body = { operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: path.join(src, 'root.txt'), destRelativePath: 'root.txt' }] };
+      const first = await (await post(`${base}/api/execute`, body)).json();
+      assert.equal(first.successCount, 1);
+      const second = await (await post(`${base}/api/execute`, body)).json();
+      assert.equal(second.errorCount, 0);
+      assert.match(second.results[0].destPath, /root \(1\)\.txt$/);
+      assert.deepEqual(fs.readdirSync(dst).sort(), ['root (1).txt', 'root.txt']);
+    });
+
+    await test('overwrite atomico: nessun file temporaneo residuo', async () => {
+      const result = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'overwrite', destFolder: dst,
+        items: [{ sourceFullPath: path.join(deep, 'deep.txt'), destRelativePath: 'root.txt' }],
+      })).json();
+      assert.equal(result.errorCount, 0, JSON.stringify(result.results));
+      assert.equal(fs.readFileSync(path.join(dst, 'root.txt'), 'utf8'), 'deep');
+      assert.deepEqual(fs.readdirSync(dst).filter((f) => f.includes('.tmp')), []);
+    });
+
+    await test('path traversal nella destinazione bloccato', async () => {
+      const result = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: path.join(src, 'root.txt'), destRelativePath: '../escaped.txt' }],
+      })).json();
+      assert.equal(result.errorCount, 1);
+      assert.equal(fs.existsSync(path.join(tmp, 'escaped.txt')), false);
+    });
+
+    await test('richiesta execute malformata non provoca 500', async () => {
+      const notArray = await post(`${base}/api/execute`, { destFolder: dst, items: 'nope' });
+      assert.equal(notArray.status, 400);
+
+      const nullItem = await (await post(`${base}/api/execute`, {
+        operation: 'copy', destFolder: dst, items: [null],
+      })).json();
+      assert.equal(nullItem.errorCount, 1);
+    });
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  } finally {
+    server.kill('SIGKILL');
+  }
+}
+
+await clientTests();
+await generatedScriptTests();
+await serverTests();
+console.log(`\n${passed}/${passed + failed} test superati`);
+process.exit(failed ? 1 : 0);

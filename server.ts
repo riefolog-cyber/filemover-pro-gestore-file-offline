@@ -21,6 +21,14 @@ import { promisify } from 'util';
 const execAsync = promisify(exec);
 const isProd = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
+// Di default il server espone API che spostano/cancellano file: resta quindi
+// attestato solo su loopback. Per accesso LAN occorre impostare HOST=0.0.0.0
+// e autorizzare esplicitamente gli host con FILEMOVER_ALLOWED_HOSTS (vedi .env.example).
+const HOST = process.env.HOST || '127.0.0.1';
+const MAX_SCAN_DEPTH = 32;
+const MAX_SCAN_FILES = 50000;
+const MAX_EXECUTE_ITEMS = 20000;
+const MAX_PREFLIGHT_PATHS = 20000;
 
 // Timeout for the native folder-picker dialog (generous: user may take a while).
 // Prevents the /api/browse request from hanging forever if the dialog gets stuck.
@@ -31,29 +39,57 @@ const BROWSE_DIALOG_OPTS = {
 };
 
 // Le API spostano ed eliminano file reali: rispondono solo all'app stessa.
-// Senza questo controllo qualsiasi sito web aperto nel browser potrebbe
-// inviare POST a http://127.0.0.1:<porta>/api/execute (CSRF).
-function isSameOriginRequest(req: { headers: { origin?: string; host?: string } }): boolean {
+// Oltre al controllo sull'Origin verifichiamo l'Host: senza questo, un sito
+// malevolo con DNS rebinding (il suo dominio punta a 127.0.0.1) passerebbe
+// il confronto Origin/Host e potrebbe spostare file dell'utente.
+function isAllowedHost(req: { headers: { host?: string } }): boolean {
+  const raw = String(req.headers.host || '');
+  const hostname = raw.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
+    return true;
+  }
+  const extra = (process.env.FILEMOVER_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  return extra.includes(hostname);
+}
+
+function isSameOriginRequest(req: {
+  headers: { origin?: string; host?: string };
+}): boolean {
+  if (!isAllowedHost(req)) return false;
   const origin = req.headers.origin;
   if (!origin) return true; // navigazione diretta, curl, health-check del .bat
   try {
     return new URL(origin).host === (req.headers.host || '');
   } catch {
-    return false;
+    return false; // Origin: null (es. pagine file://) non è autorizzato
   }
 }
 
 // copyFile puo' "riuscire" anche con una copia incompleta (disco pieno,
-// antivirus): prima di eliminare l'originale la verifichiamo.
+// antivirus): scriviamo prima in un file temporaneo nella stessa cartella,
+// verifichiamo la dimensione e solo allora lo spostiamo sul nome finale.
+// Così né una copia parziale né una sovrascrittura interrotta sono visibili.
 async function copyVerified(srcPath: string, targetPath: string): Promise<void> {
-  const srcSize = (await fs.promises.stat(srcPath)).size;
-  await fs.promises.copyFile(srcPath, targetPath);
-  const destSize = (await fs.promises.stat(targetPath)).size;
-  if (destSize !== srcSize) {
-    await fs.promises.rm(targetPath, { force: true }).catch(() => {});
-    throw new Error(
-      `Copia incompleta (${destSize} di ${srcSize} byte): file originale conservato`
-    );
+  const tmpPath = path.join(
+    path.dirname(targetPath),
+    `.${path.basename(targetPath)}.filemover-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  try {
+    const srcSize = (await fs.promises.stat(srcPath)).size;
+    await fs.promises.copyFile(srcPath, tmpPath);
+    const copiedSize = (await fs.promises.stat(tmpPath)).size;
+    if (copiedSize !== srcSize) {
+      throw new Error(
+        `Copia incompleta (${copiedSize} di ${srcSize} byte): file originale conservato`
+      );
+    }
+    // rename nella stessa cartella è atomico e sostituisce il target esistente.
+    await fs.promises.rename(tmpPath, targetPath);
+  } finally {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
   }
 }
 
@@ -309,7 +345,7 @@ try {
   // API 3: Scan a directory recursively on disk
   app.post('/api/scan', async (req, res) => {
     try {
-      const { folderPath, recursive = true } = req.body;
+      const { folderPath, recursive = true, maxDepth = 0 } = req.body;
       if (!folderPath || typeof folderPath !== 'string') {
         return res.status(400).json({ error: 'Percorso cartella obbligatorio' });
       }
@@ -337,8 +373,16 @@ try {
 
       const files: ScannedFile[] = [];
       let totalSize = 0;
+      let truncated = false;
+
+      // Il client può chiedere una profondità massima; in ogni caso esiste un
+      // limite assoluto per non congelare il server su cartelle enormi.
+      const requestedDepth = Number(maxDepth) || 0;
+      const depthLimit =
+        requestedDepth > 0 ? Math.min(requestedDepth, MAX_SCAN_DEPTH) : MAX_SCAN_DEPTH;
 
       async function scanDir(currentDir: string, currentRelative: string, depth: number) {
+        if (truncated) return;
         let entries: fs.Dirent[] = [];
         try {
           entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
@@ -348,6 +392,7 @@ try {
         }
 
         for (const entry of entries) {
+          if (truncated) break;
           const entryFull = path.join(currentDir, entry.name);
           const entryRel = currentRelative ? `${currentRelative}/${entry.name}` : entry.name;
 
@@ -358,9 +403,17 @@ try {
 
           if (entry.isDirectory()) {
             if (recursive) {
-              await scanDir(entryFull, entryRel, depth + 1);
+              if (depth + 1 > depthLimit) {
+                if (requestedDepth === 0) truncated = true; // limite di sicurezza, non scelta utente
+              } else {
+                await scanDir(entryFull, entryRel, depth + 1);
+              }
             }
           } else if (entry.isFile()) {
+            if (files.length >= MAX_SCAN_FILES) {
+              truncated = true;
+              break;
+            }
             try {
               const fileStat = await fs.promises.stat(entryFull);
               const ext = path.extname(entry.name).toLowerCase();
@@ -391,6 +444,7 @@ try {
         folderName: path.basename(resolvedPath),
         totalFiles: files.length,
         totalSize,
+        truncated,
         files,
       });
     } catch (err) {
@@ -408,7 +462,7 @@ try {
       }
 
       const resolvedDest = path.resolve(destFolder);
-      const list = Array.isArray(paths) ? paths.slice(0, 20000) : [];
+      const list = Array.isArray(paths) ? paths.slice(0, MAX_PREFLIGHT_PATHS) : [];
       const conflicts: string[] = [];
 
       for (const entry of list) {
@@ -451,6 +505,10 @@ try {
         return res.status(400).json({ error: 'Cartella di destinazione mancante' });
       }
 
+      if (!Array.isArray(items)) {
+        return res.status(400).json({ error: 'Elenco file non valido' });
+      }
+
       const resolvedDest = path.resolve(destFolder);
       // Ensure base destination folder exists
       if (!fs.existsSync(resolvedDest)) {
@@ -462,8 +520,17 @@ try {
       let skippedCount = 0;
       let errorCount = 0;
 
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
+      // Una singola richiesta non può pianificare molte operazioni: il client
+      // invia comunque un file alla volta per il progresso in tempo reale.
+      const safeItems = items.slice(0, MAX_EXECUTE_ITEMS);
+
+      for (let i = 0; i < safeItems.length; i++) {
+        const item = safeItems[i];
+        if (!item || typeof item !== 'object') {
+          errorCount++;
+          results.push({ index: i, status: 'error', message: 'Elemento non valido' });
+          continue;
+        }
         const srcPath = item.sourceFullPath;
 
         if (!srcPath || !fs.existsSync(srcPath)) {
@@ -504,6 +571,9 @@ try {
               const baseName = path.basename(targetPath, ext);
               let counter = 1;
               while (fs.existsSync(targetPath)) {
+                if (counter > 10000) {
+                  throw new Error('Impossibile trovare un nome libero dopo 10000 tentativi');
+                }
                 targetPath = path.join(targetDir, `${baseName} (${counter})${ext}`);
                 counter++;
               }
@@ -519,7 +589,21 @@ try {
             } catch {
               // EXDEV: dischi diversi. Copia verificata, poi rimozione dell'originale
               await copyVerified(srcPath, targetPath);
-              await fs.promises.unlink(srcPath);
+              try {
+                await fs.promises.unlink(srcPath);
+              } catch (unlinkErr) {
+                // Non dichiarare successo se l'originale è ancora lì: l'utente
+                // deve sapere che la copia è riuscita ma lo spostamento no.
+                errorCount++;
+                results.push({
+                  index: i,
+                  sourcePath: srcPath,
+                  destPath: targetPath,
+                  status: 'error',
+                  message: `Copia riuscita ma rimozione originale fallita: ${(unlinkErr as Error).message}`,
+                });
+                continue;
+              }
             }
           } else {
             // Copy verificata
@@ -547,7 +631,8 @@ try {
 
       res.json({
         success: true,
-        total: items.length,
+        total: safeItems.length,
+        truncated: items.length > safeItems.length,
         successCount,
         skippedCount,
         errorCount,
@@ -563,7 +648,7 @@ try {
   if (!isProd) {
     // Development mode: Mount Vite middleware
     const vite = await createViteServer({
-      server: { middlewareMode: true, host: '0.0.0.0' },
+      server: { middlewareMode: true, host: HOST },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -588,8 +673,8 @@ try {
     }
   }
 
-  app.listen(Number(PORT), () => {
-    console.log(`[FileMover Pro] Server attivo su http://localhost:${PORT}`);
+  app.listen(Number(PORT), HOST, () => {
+    console.log(`[FileMover Pro] Server attivo su http://${HOST}:${PORT}`);
   });
 }
 

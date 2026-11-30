@@ -23,15 +23,24 @@ import {
   ServerStatus,
 } from './types/fileMover';
 import {
+  calculateBaseDestination,
   calculateDestination,
   evaluateFileFilter,
   exportMovedZip,
+  findExistingNativeDestinations,
   getOrCreateDirectoryHandle,
+  isActionableFile,
   parseWebkitFileList,
+  plannedPreflightPaths,
   removeSourceEntry,
   resolveNativeConflict,
   scanNativeDirectory,
 } from './utils/fileSystem';
+import {
+  NESTED_FOLDER_MESSAGE,
+  SAME_FOLDER_MESSAGE,
+  resolveExecutionPlan,
+} from './utils/executionMode';
 
 const DEFAULT_CRITERIA: FilterCriteria = {
   extensionMode: 'all',
@@ -82,12 +91,17 @@ const folderNameFromPath = (fullPath: string) => {
   return parts[parts.length - 1] || fullPath;
 };
 
-// Normalizza un percorso per confronti (separatori, slash finale, maiuscole Windows)
-const normalizePath = (p?: string) =>
-  (p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-
-const SAME_FOLDER_MESSAGE =
-  'La cartella di destinazione coincide con quella di origine: i file verrebbero solo rinominati sul posto. Scegli una cartella diversa.';
+const EMPTY_PROGRESS: ExecutionProgress = {
+  total: 0,
+  completed: 0,
+  successCount: 0,
+  errorCount: 0,
+  skippedCount: 0,
+  currentFileName: '',
+  isExecuting: false,
+  isComplete: false,
+  logs: [],
+};
 
 export default function App() {
   const [source, setSource] = useState<FolderSource | null>(null);
@@ -103,6 +117,9 @@ export default function App() {
   const [executionBlockedReason, setExecutionBlockedReason] = useState<string | null>(null);
   // Destinazioni che esistono già sul disco (percorso relativo, minuscolo)
   const [diskConflicts, setDiskConflicts] = useState<Set<string>>(new Set());
+  // Dopo un'esecuzione la destinazione è cambiata: forza un nuovo preflight
+  // anche se l'elenco dei percorsi pianificati è identico al precedente.
+  const [conflictRefresh, setConflictRefresh] = useState(0);
 
   // Server direct disk status
   const [serverStatus, setServerStatus] = useState<ServerStatus>({ connected: false });
@@ -112,17 +129,7 @@ export default function App() {
   const [showExecutionModal, setShowExecutionModal] = useState(false);
   const [showScriptModal, setShowScriptModal] = useState(false);
   const cancelRequestRef = useRef(false);
-  const [executionProgress, setExecutionProgress] = useState<ExecutionProgress>({
-    total: 0,
-    completed: 0,
-    successCount: 0,
-    errorCount: 0,
-    skippedCount: 0,
-    currentFileName: '',
-    isExecuting: false,
-    isComplete: false,
-    logs: [],
-  });
+  const [executionProgress, setExecutionProgress] = useState<ExecutionProgress>(EMPTY_PROGRESS);
 
   // Check if Native File System Access API is supported by the browser
   const isNativeSupported = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
@@ -169,12 +176,20 @@ export default function App() {
   }, []);
 
   const resetAll = useCallback(() => {
+    cancelRequestRef.current = true;
     setSource(null);
     setDestination({ name: '', type: 'virtual' });
     setRawFiles([]);
     setCriteria(DEFAULT_CRITERIA);
     setSettings(DEFAULT_SETTINGS);
     setNativeErrorNotice(null);
+    setDiskConflicts(new Set());
+    setConflictRefresh((n) => n + 1);
+    setExecutionBlockedReason(null);
+    setExecutionProgress(EMPTY_PROGRESS);
+    setIsExecuting(false);
+    setShowExecutionModal(false);
+    setShowScriptModal(false);
   }, []);
 
   // Update criteria partially
@@ -187,14 +202,17 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...updated }));
   }, []);
 
-  // Destinazione coincidente con l'origine (percorsi su disco noti)
-  const destinationEqualsSource = useMemo(
-    () => {
-      const src = normalizePath(source?.fullPath);
-      const dst = normalizePath(destination.fullPath);
-      return !!src && !!dst && src === dst;
-    },
-    [source?.fullPath, destination.fullPath]
+  // Come eseguire l'operazione e quali combinazioni origine/destinazione sono
+  // incoerenti (percorsi noti, handle del browser, server locale).
+  const executionPlan = useMemo(
+    () =>
+      resolveExecutionPlan({
+        source,
+        destination,
+        operation: settings.operation,
+        serverConnected: serverStatus.connected,
+      }),
+    [source, destination, settings.operation, serverStatus.connected]
   );
 
   // Sblocca l'esecuzione appena la destinazione viene cambiata
@@ -202,8 +220,7 @@ export default function App() {
     setExecutionBlockedReason(null);
   }, [destination.handle, destination.fullPath, destination.name]);
 
-  const blockingIssue =
-    executionBlockedReason ?? (destinationEqualsSource ? SAME_FOLDER_MESSAGE : null);
+  const blockingIssue = executionBlockedReason ?? executionPlan.issue;
 
   // Scan folder on disk via local server
   const loadFolderFromDisk = async (folderPath: string) => {
@@ -211,7 +228,11 @@ export default function App() {
       const res = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ folderPath, recursive: criteria.includeSubfolders }),
+        body: JSON.stringify({
+          folderPath,
+          recursive: criteria.includeSubfolders,
+          maxDepth: criteria.maxDepth,
+        }),
       });
       const data = await res.json();
       if (res.ok && data.files) {
@@ -232,7 +253,11 @@ export default function App() {
           name: prev.name.trim() ? prev.name : defaultDestFolderName(data.folderName),
           fullPath: prev.fullPath || (serverStatus.connected ? defaultDestFolderName(data.folderPath) : undefined),
         }));
-        setNativeErrorNotice(null);
+        setNativeErrorNotice(
+          data.truncated
+            ? `Scansione interrotta al limite di sicurezza (${data.totalFiles} file): restringi la cartella o la profondità per vedere tutti i file.`
+            : null
+        );
       } else {
         setNativeErrorNotice(data.error || 'Impossibile leggere la cartella specificata.');
       }
@@ -362,64 +387,82 @@ export default function App() {
     });
   };
 
-  // Re-evaluate filters and calculate destinations for all files
+  // Re-evaluate filters and calculate destinations for all files.
+  // I conflitti già presenti sul disco vengono semiati nella stessa mappa usata
+  // per i file pianificati: così l'anteprima mostra il nome FINALE (es. "(1)"),
+  // non quello che il server/native cambierebbe a esecuzione.
   const processedFiles = useMemo(() => {
-    const existingPaths = new Set<string>();
+    const existingPaths = new Set<string>(diskConflicts);
 
     return rawFiles.map((file) => {
       // 1. Evaluate filter rules
       const filterResult = evaluateFileFilter(file, criteria);
 
-      // 2. Calculate destination
-      const destResult = calculateDestination(
-        file,
-        destination.name,
-        settings,
-        existingPaths
-      );
+      if (!filterResult.matches) {
+        return {
+          ...file,
+          matchesFilter: false,
+          matchedRules: filterResult.matched,
+          unmatchedRules: filterResult.unmatched,
+          calculatedDestination: '',
+          calculatedFilename: file.name,
+          plannedRelativePath: '',
+          hasConflict: false,
+          willSkip: false,
+        };
+      }
 
-      // 3. Conflitto con un file già presente nella destinazione
-      const relDest = stripDestPrefix(destResult.destinationPath, destination.name).toLowerCase();
-      const onDiskConflict = diskConflicts.has(relDest);
+      // 2. Percorso base (prima dei conflitti) usato dal preflight
+      const base = calculateBaseDestination(file, destination.name, settings);
+
+      // 3. Destinazione finale, con conflitti risolti secondo la strategia scelta
+      const destResult = calculateDestination(file, destination.name, settings, existingPaths);
 
       return {
         ...file,
-        matchesFilter: filterResult.matches,
+        matchesFilter: true,
         matchedRules: filterResult.matched,
         unmatchedRules: filterResult.unmatched,
         calculatedDestination: destResult.destinationPath,
         calculatedFilename: destResult.fileName,
-        hasConflict: destResult.hasConflict || onDiskConflict,
-        willSkip:
-          destResult.willSkip || (onDiskConflict && settings.conflictResolution === 'skip'),
+        plannedRelativePath: base.relativePath,
+        hasConflict: destResult.hasConflict,
+        willSkip: destResult.willSkip,
       };
     });
   }, [rawFiles, criteria, destination.name, settings, diskConflicts]);
 
-  // Percorsi relativi delle destinazioni pianificate, per il controllo sul disco
+  // Percorsi relativi delle destinazioni pianificate (prima dei conflitti),
+  // per il controllo sul disco. Usare il nome finale sarebbe instabile: se
+  // "A.pdf" diventa "A (1).pdf", il preflight deve continuare a chiedere "A.pdf".
   const plannedDests = useMemo(
     () =>
       Array.from(
         new Set(
           processedFiles
-            .filter((f) => f.matchesFilter)
-            .map((f) => stripDestPrefix(f.calculatedDestination, destination.name))
+            .filter((f) => f.matchesFilter && f.plannedRelativePath)
+            .map((f) => f.plannedRelativePath as string)
         )
       ),
-    [processedFiles, destination.name]
+    [processedFiles]
   );
-  const plannedDestsKey = plannedDests.join('\n');
+  // Con nomi "(n)" già occupati, il preflight deve controllare anche i candidati:
+  // altrimenti l'anteprima direbbe "A (1).pdf" e il server scriverebbe "A (2).pdf".
+  const preflightPaths = useMemo(
+    () => plannedPreflightPaths(plannedDests, settings.conflictResolution),
+    [plannedDests, settings.conflictResolution]
+  );
+  const preflightPathsKey = preflightPaths.join('\n');
 
-  // Conflitti reali sul disco (solo con server locale): l'anteprima non deve
-  // dichiarare "libera" una destinazione dove il nome esiste già.
+  // Conflitti reali sul disco: l'anteprima non deve dichiarare "libera" una
+  // destinazione dove il nome esiste già. Server locale → /api/preflight;
+  // File System Access API → verifica diretta degli handle (senza creare cartelle).
   useEffect(() => {
-    const destFolder = destination.fullPath;
-    if (
-      !serverStatus.connected ||
-      destination.type !== 'server' ||
-      !destFolder ||
-      plannedDests.length === 0
-    ) {
+    const serverMode =
+      serverStatus.connected && destination.type === 'server' && !!destination.fullPath;
+    const nativeMode = !serverMode && !!destination.handle;
+
+    if ((!serverMode && !nativeMode) || preflightPaths.length === 0) {
       setDiskConflicts(new Set<string>());
       return;
     }
@@ -427,14 +470,22 @@ export default function App() {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('/api/preflight', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ destFolder, paths: plannedDests }),
-        });
-        const data = await res.json();
-        if (!cancelled && res.ok && Array.isArray(data.conflicts)) {
-          setDiskConflicts(new Set(data.conflicts.map((p: string) => p.toLowerCase())));
+        if (serverMode && destination.fullPath) {
+          const res = await fetch('/api/preflight', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ destFolder: destination.fullPath, paths: preflightPaths }),
+          });
+          const data = await res.json();
+          if (!cancelled && res.ok && Array.isArray(data.conflicts)) {
+            setDiskConflicts(new Set(data.conflicts.map((p: string) => p.toLowerCase())));
+          }
+        } else if (destination.handle) {
+          const conflicts = await findExistingNativeDestinations(
+            destination.handle,
+            preflightPaths
+          );
+          if (!cancelled) setDiskConflicts(conflicts);
         }
       } catch {
         // Controllo best-effort: senza risposta resta la stima del client
@@ -445,8 +496,16 @@ export default function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-    // plannedDestsKey riassume il contenuto della lista
-  }, [serverStatus.connected, destination.type, destination.fullPath, plannedDestsKey]);
+    // preflightPathsKey riassume il contenuto della lista
+  }, [
+    serverStatus.connected,
+    destination.type,
+    destination.fullPath,
+    destination.handle,
+    settings.conflictResolution,
+    preflightPathsKey,
+    conflictRefresh,
+  ]);
 
   // Toggle single file selection
   const handleToggleFile = useCallback((fileId: string) => {
@@ -470,7 +529,7 @@ export default function App() {
 
   // Download reorganized ZIP bundle (optional export)
   const handleDownloadZip = async () => {
-    const filesToMove = processedFiles.filter((f) => f.matchesFilter && f.selectedForAction);
+    const filesToMove = processedFiles.filter(isActionableFile);
     if (filesToMove.length === 0 || !destination.name.trim()) return;
 
     try {
@@ -496,16 +555,30 @@ export default function App() {
 
   // Execute Move / Copy operation REAL ON DISK
   const handleExecuteOperation = async () => {
-    const filesToMove = processedFiles.filter((f) => f.matchesFilter && f.selectedForAction);
+    const filesToMove = processedFiles.filter(isActionableFile);
     const destName = destination.fullPath || destination.name;
     if (filesToMove.length === 0 || !destName.trim()) return;
 
-    // Con gli handle nativi il confronto tra percorsi non è possibile:
-    // isSameEntry dice se origine e destinazione sono la stessa cartella.
+    if (executionPlan.issue) {
+      setExecutionBlockedReason(executionPlan.issue);
+      return;
+    }
+
+    // Con gli handle nativi non esistono percorsi assoluti confrontabili, ma
+    // isSameEntry (uguale) e resolve() (discendente) coprono entrambi i casi
+    // pericolosi: destinazione = origine oppure annidata dentro l'origine.
     if (source?.handle && destination.handle) {
       const sameFolder = await source.handle.isSameEntry(destination.handle).catch(() => false);
-      if (sameFolder) {
-        setExecutionBlockedReason(SAME_FOLDER_MESSAGE);
+      const nested =
+        !sameFolder &&
+        ((await source.handle.resolve(destination.handle).catch(() => null)) !== null ||
+          (await destination.handle.resolve(source.handle).catch(() => null)) !== null);
+      if (sameFolder || nested) {
+        setExecutionBlockedReason(
+          sameFolder
+            ? SAME_FOLDER_MESSAGE
+            : NESTED_FOLDER_MESSAGE
+        );
         return;
       }
     }
@@ -529,12 +602,7 @@ export default function App() {
     setExecutionProgress(initialProgress);
 
     // PATHWAY 1: Local Server Connected AND both are server paths
-    if (
-      serverStatus.connected &&
-      source?.type === 'server' &&
-      destination.type === 'server' &&
-      (destination.fullPath || destination.name)
-          ) {
+    if (executionPlan.mode === 'server') {
       let processedByServer = 0;
       try {
         const destFolder = destination.fullPath || destination.name;
@@ -637,25 +705,28 @@ export default function App() {
         if (settings.operation === 'move' && source?.fullPath) {
           await loadFolderFromDisk(source.fullPath);
         }
+        setConflictRefresh((n) => n + 1);
         setIsExecuting(false);
         return;
       } catch (err) {
-        console.error('Server execute failed, trying browser handles:', err);
-        // Se il server aveva già elaborato dei file, ripartire con il percorso
-        // browser duplicherebbe le operazioni: chiudiamo con quanto fatto.
-        if (processedByServer > 0) {
-          setExecutionProgress((prev) => ({
-            ...prev,
-            isExecuting: false,
-            isComplete: true,
-            currentFileName: 'Operazione interrotta: server locale non raggiungibile',
-          }));
-          if (settings.operation === 'move' && source?.fullPath) {
-            await loadFolderFromDisk(source.fullPath);
-          }
-          setIsExecuting(false);
-          return;
+        // Con la destinazione su disco non esiste un percorso browser
+        // alternativo: riprovare con gli handle farebbe fallire ogni file.
+        console.error('Server execute failed:', err);
+        setExecutionProgress((prev) => ({
+          ...prev,
+          isExecuting: false,
+          isComplete: true,
+          currentFileName:
+            processedByServer > 0
+              ? 'Operazione interrotta: server locale non raggiungibile'
+              : 'Server locale non raggiungibile: nessun file modificato',
+        }));
+        if (processedByServer > 0 && settings.operation === 'move' && source?.fullPath) {
+          await loadFolderFromDisk(source.fullPath);
         }
+        setConflictRefresh((n) => n + 1);
+        setIsExecuting(false);
+        return;
       }
     }
 
@@ -800,6 +871,7 @@ export default function App() {
       setRawFiles((prev) => prev.filter((f) => !movedIds.has(f.id)));
     }
 
+    setConflictRefresh((n) => n + 1);
     setIsExecuting(false);
   };
 
@@ -888,7 +960,7 @@ export default function App() {
       {/* MODALE SCRIPT OPZIONALE */}
       {showScriptModal && (
         <ScriptModal
-          files={processedFiles.filter((f) => f.matchesFilter && f.selectedForAction)}
+          files={processedFiles.filter(isActionableFile)}
           sourceFolderName={source?.fullPath || source?.name || 'Origine'}
           settings={settings}
           onClose={() => setShowScriptModal(false)}

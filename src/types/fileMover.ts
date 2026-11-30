@@ -76,6 +76,10 @@ export interface FileItem {
   // Destination calculation
   calculatedDestination: string;
   calculatedFilename: string;
+  // Percorso relativo pianificato PRIMA della risoluzione dei conflitti.
+  // Usato per il preflight sul disco: anche se il nome finale diventa "(1)",
+  // dobbiamo continuare a sapere che il nome originale era occupato.
+  plannedRelativePath?: string;
   selectedForAction: boolean;
   
   // Matching explanation
