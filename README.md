@@ -59,11 +59,11 @@ Il contatore "N di M file corrispondono" si aggiorna in tempo reale.
 
 - **Modalità**: Sposta (elimina gli originali) oppure Copia (li conserva).
 - **Alberatura**: mantieni struttura originale · appiattisci tutto · raggruppa per estensione · raggruppa per data (AAAA/MM) · sottocartella personalizzata.
-- **Conflitti di omonimia**: rinomina con `(1)`, `(2)`… (consigliato) · sovrascrivi · salta.
+- **Conflitti di omonimia**: rinomina con `(1)`, `(2)`… (consigliato) · sovrascrivi · salta. Con "sovrascrivi" il file esistente viene prima copiato in `<destinazione>/.filemover-backup/<esecuzione>/`, sia via server sia in modalità browser nativa.
 
 ### Passo 4. Anteprima obbligatoria ed esecuzione
 
-Nessun file viene toccato prima che tu prema **Avvia Spostamento/Copia**. L'anteprima mostra per ogni file: origine, dimensione, data e **destinazione calcolata**, con ricerca, filtri (conformi/esclusi/tutti), selezione singola o totale e dettaglio dei criteri soddisfatti.
+Nessun file viene toccato prima che tu prema **Avvia Spostamento/Copia**. L'anteprima mostra per ogni file: origine, dimensione, data e **destinazione calcolata**, con ricerca, filtri (conformi/esclusi/tutti), selezione singola o totale e dettaglio dei criteri soddisfatti. Con migliaia di file la tabella ne disegna solo una parte ("Mostra altri"), per non bloccare il browser: conteggi, selezioni ed esecuzione riguardano comunque l'intero elenco.
 
 A operazione completata: barra di avanzamento, registro per-file e **report CSV** scaricabile.
 
@@ -76,7 +76,7 @@ A operazione completata: barra di avanzamento, registro per-file e **report CSV*
 | **Server locale** | Sempre che è attivo (banner verde "Motore Disco Diretto") | Spostamento/copia reali via API, anche tra dischi diversi |
 | **Browser nativo** (Chrome/Edge) | Senza server, con permessi di scrittura concessi | File System Access API, reale su disco |
 | **Script 1-clic** | Senza permessi diretti | Scarica `.ps1` / `.bat` (Windows) o `.sh` (Mac/Linux) ed eseguilo |
-| **Archivio ZIP** | Solo export | ZIP con la nuova struttura già organizzata |
+| **Archivio ZIP** | Solo export | ZIP con la nuova struttura già organizzata (in memoria: oltre 1,5 GB la selezione viene rifiutata con un avviso, conviene esportare a gruppi) |
 
 Dalla modale di esecuzione puoi sempre ripiegare su ZIP o script.
 
@@ -109,7 +109,7 @@ API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POS
 
 ### Registro e annullamento
 
-Il server locale salva in `~/.filemover-pro/history.json` (sovrascrivibile con `FILEMOVER_HISTORY_FILE`) le ultime 20 esecuzioni. Nella sezione "5. Registro Operazioni" puoi annullare l'ultima: i file spostati tornano nella posizione originale (con un suffisso se il nome è già occupato), mentre le copie vengono eliminate solo se non sono state modificate dopo la copia. Prima di sovrascrivere, il file esistente viene spostato in `<destinazione>/.filemover-backup/<esecuzione>/` (cartella nascosta, ignorata dalle scansioni): l'annullamento lo ripristina. L'anteprima verifica anche che la destinazione sia scrivibile e che lo spazio libero basti per una copia, bloccando l'esecuzione se non è così. Il registro viene scritto in modo raggruppato (una scrittura per esecuzione, non una per file) e le cartelle di backup svuotate dall'annullamento vengono rimosse; i backup delle sovrascritture **non** annullate restano invece in `<destinazione>/.filemover-backup/` e puoi eliminarli a mano quando non servono più. Il registro resta disponibile dopo il riavvio; con la sola versione HTML senza server l'annullamento non è disponibile.
+Il server locale salva in `~/.filemover-pro/history.json` (sovrascrivibile con `FILEMOVER_HISTORY_FILE`) le ultime 20 esecuzioni. Nella sezione "5. Registro Operazioni" puoi annullare l'ultima: i file spostati tornano nella posizione originale (con un suffisso se il nome è già occupato), mentre le copie vengono eliminate solo se non sono state modificate dopo la copia. Prima di sovrascrivere, il file esistente viene spostato in `<destinazione>/.filemover-backup/<esecuzione>/` (cartella nascosta, ignorata dalle scansioni): l'annullamento lo ripristina. L'anteprima verifica anche che la destinazione sia scrivibile e che lo spazio libero basti per una copia, bloccando l'esecuzione se non è così. Il registro viene scritto in modo raggruppato (una scrittura per esecuzione, non una per file) e le cartelle di backup svuotate dall'annullamento vengono rimosse; i backup delle sovrascritture **non** annullate restano invece in `<destinazione>/.filemover-backup/` e puoi eliminarli a mano quando non servono più. Il registro resta disponibile dopo il riavvio; con la sola versione HTML senza server l'annullamento non è disponibile, ma la copia dei file sovrascritti viene creata ugualmente in `<destinazione>/.filemover-backup/` (da ripristinare a mano).
 
 ---
 

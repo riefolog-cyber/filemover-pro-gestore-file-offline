@@ -798,6 +798,9 @@ export function generateBatchScript(
   return lines.join('\r\n');
 }
 
+/** Oltre questa soglia un archivio ZIP non sta nella memoria di una pagina web. */
+export const MAX_ZIP_ARCHIVE_BYTES = 1.5 * 1024 ** 3;
+
 /**
  * Packages the selected files according to their calculated destinations into a downloadable ZIP archive
  */
@@ -806,6 +809,15 @@ export async function exportMovedZip(
   destFolderName: string,
   onProgress?: (percent: number, currentFile: string) => void
 ): Promise<Blob> {
+  // L'archivio viene costruito interamente in memoria: oltre questa soglia la
+  // scheda del browser va in errore senza spiegazioni, quindi meglio rifiutare.
+  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
+  if (totalBytes > MAX_ZIP_ARCHIVE_BYTES) {
+    throw new Error(
+      `Selezione troppo grande per un archivio ZIP in memoria (${(totalBytes / 1024 ** 3).toFixed(1)} GB, limite ${MAX_ZIP_ARCHIVE_BYTES / 1024 ** 3} GB). Esporta i file in più gruppi.`
+    );
+  }
+
   const zip = new JSZip();
   const total = files.length;
   let added = 0;
@@ -898,6 +910,12 @@ export async function findExistingNativeDestinations(
   return found;
 }
 
+/** Tetto ai tentativi di rinomina per omonimo (come sul server). */
+export const MAX_NATIVE_RENAME_ATTEMPTS = 10000;
+
+/** Sottocartella della destinazione in cui vengono salvate le versioni precedenti. */
+export const NATIVE_BACKUP_DIR = '.filemover-backup';
+
 /**
  * Resolves name conflicts against files already present on disk (File System Access API).
  * Returns the final file name to use, or null if the file must be skipped.
@@ -929,9 +947,78 @@ export async function resolveNativeConflict(
   let candidate = `${baseName} (${counter})${ext}`;
   while (await exists(candidate)) {
     counter++;
+    // Stesso limite del server: senza un tetto la cartella con migliaia di
+    // omonimi bloccherebbe la scheda in un ciclo infinito.
+    if (counter > MAX_NATIVE_RENAME_ATTEMPTS) {
+      throw new Error(
+        `Impossibile trovare un nome libero per "${fileName}" dopo ${MAX_NATIVE_RENAME_ATTEMPTS} tentativi`
+      );
+    }
     candidate = `${baseName} (${counter})${ext}`;
   }
   return candidate;
+}
+
+/**
+ * Copia un file già presente nella destinazione prima di sovrascriverlo.
+ *
+ * In modalità nativa non esiste un registro di annullamento: senza questa copia
+ * "sovrascrivi" distruggerebbe il file precedente in modo irreversibile, mentre
+ * lo stesso pulsante via server salva un backup. Ritorna il percorso (relativo
+ * alla destinazione) della copia, oppure null se non c'era nulla da salvare.
+ */
+export async function backupExistingNativeFile(
+  targetDir: FileSystemDirectoryHandle,
+  fileName: string,
+  runId: string
+): Promise<string | null> {
+  let existing: { getFile: () => Promise<Blob> };
+  try {
+    existing = await targetDir.getFileHandle(fileName);
+  } catch {
+    return null; // il file non esiste: nessun backup necessario
+  }
+
+  const data = await existing.getFile();
+  const root = await targetDir.getDirectoryHandle(NATIVE_BACKUP_DIR, { create: true });
+  const runDir = await root.getDirectoryHandle(runId, { create: true });
+
+  // Due file diversi possono finire sullo stesso nome (es. appiattimento di
+  // omonimi): la seconda copia non deve cancellare la prima, altrimenti
+  // l'originale andrebbe perso comunque.
+  const dot = fileName.lastIndexOf('.');
+  const baseName = dot > 0 ? fileName.slice(0, dot) : fileName;
+  const ext = dot > 0 ? fileName.slice(dot) : '';
+  let backupName = fileName;
+  for (let n = 1; ; n++) {
+    try {
+      await runDir.getFileHandle(backupName);
+    } catch {
+      break; // nome libero
+    }
+    if (n > MAX_NATIVE_RENAME_ATTEMPTS) {
+      throw new Error(`Impossibile salvare la copia di "${fileName}": troppi omonimi nel backup`);
+    }
+    backupName = `${baseName} (${n})${ext}`;
+  }
+
+  const backupFile = await runDir.getFileHandle(backupName, { create: true });
+  const writable = await backupFile.createWritable();
+  try {
+    await writable.write(data);
+    await writable.close();
+  } catch (err) {
+    // Una copia incompleta non protegge nulla: si annulla e si blocca l'overwrite.
+    try {
+      await writable.abort();
+    } catch {
+      // anche l'annullamento può fallire: l'errore originale è più utile
+    }
+    throw new Error(
+      `Impossibile salvare la copia del file esistente prima di sovrascriverlo: ${(err as Error).message}`
+    );
+  }
+  return `${NATIVE_BACKUP_DIR}/${runId}/${backupName}`;
 }
 
 /**

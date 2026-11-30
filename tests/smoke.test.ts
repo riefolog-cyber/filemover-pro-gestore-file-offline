@@ -14,9 +14,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  backupExistingNativeFile,
   calculateBaseDestination,
   calculateDestination,
+  exportMovedZip,
   generateBashScript,
+  resolveNativeConflict,
   generateBatchScript,
   generatePowerShellScript,
   isActionableFile,
@@ -115,6 +118,100 @@ async function clientTests() {
     const bat = generateBatchScript([item], 'Origine', { ...settings, conflictResolution: 'skip' });
     assert.match(bat, /:FM_RESOLVE/);
     assert.match(bat, /"skip"/);
+  });
+
+  await test('nativa: la rinomina si ferma dopo il limite invece di ciclare', async () => {
+    const alwaysTaken = {
+      getFileHandle: async () => ({ getFile: async () => new Blob([]) }),
+    } as unknown as FileSystemDirectoryHandle;
+    await assert.rejects(
+      () => resolveNativeConflict(alwaysTaken, 'fattura.pdf', 'rename'),
+      /dopo 10000 tentativi/
+    );
+  });
+
+  await test('nativa: il file sovrascritto viene copiato prima del cambio', async () => {
+    type FakeFile = { content: string };
+    type FakeDir = { files: Map<string, FakeFile>; dirs: Map<string, FakeDir> };
+    const makeDir = (): FakeDir => ({ files: new Map(), dirs: new Map() });
+    const handleFor = (dir: FakeDir): FileSystemDirectoryHandle =>
+      ({
+        getFileHandle: async (name: string, opts?: { create?: boolean }) => {
+          let entry = dir.files.get(name);
+          if (!entry && !opts?.create) throw new Error(`NotFoundError: ${name}`);
+          if (!entry) {
+            entry = { content: '' };
+            dir.files.set(name, entry);
+          }
+          const target = entry;
+          return {
+            getFile: async () => new Blob([target.content]),
+            createWritable: async () => ({
+              write: async (data: Blob) => { target.content = await data.text(); },
+              close: async () => {},
+              abort: async () => {},
+            }),
+          };
+        },
+        getDirectoryHandle: async (name: string, opts?: { create?: boolean }) => {
+          let sub = dir.dirs.get(name);
+          if (!sub && !opts?.create) throw new Error(`NotFoundError: ${name}`);
+          if (!sub) {
+            sub = makeDir();
+            dir.dirs.set(name, sub);
+          }
+          return handleFor(sub);
+        },
+      }) as unknown as FileSystemDirectoryHandle;
+
+    const dest = makeDir();
+    dest.files.set('note.txt', { content: 'versione vecchia' });
+
+    const backupPath = await backupExistingNativeFile(handleFor(dest), 'note.txt', 'exec_1');
+    assert.equal(backupPath, '.filemover-backup/exec_1/note.txt');
+    assert.equal(dest.files.get('note.txt')?.content, 'versione vecchia');
+    assert.equal(
+      dest.dirs.get('.filemover-backup')?.dirs.get('exec_1')?.files.get('note.txt')?.content,
+      'versione vecchia'
+    );
+
+    // Stesso run e stesso nome (es. appiattimento di omonimi): la seconda copia
+    // non deve sovrascrivere la prima, che è l'originale vero.
+    dest.files.set('note.txt', { content: 'seconda versione' });
+    const secondBackup = await backupExistingNativeFile(handleFor(dest), 'note.txt', 'exec_1');
+    assert.equal(secondBackup, '.filemover-backup/exec_1/note (1).txt');
+    const run = dest.dirs.get('.filemover-backup')?.dirs.get('exec_1');
+    assert.equal(run?.files.get('note.txt')?.content, 'versione vecchia');
+    assert.equal(run?.files.get('note (1).txt')?.content, 'seconda versione');
+
+    // Nessun file da sovrascrivere: nessuna cartella di backup creata.
+    const empty = makeDir();
+    assert.equal(await backupExistingNativeFile(handleFor(empty), 'nuovo.txt', 'exec_2'), null);
+    assert.equal(empty.dirs.size, 0);
+  });
+
+  await test('nativa: un backup non riuscito blocca la sovrascrittura', async () => {
+    const unreadable = {
+      getFileHandle: async () => ({
+        getFile: async () => { throw new Error('lettura negata dal sistema'); },
+      }),
+    } as unknown as FileSystemDirectoryHandle;
+    await assert.rejects(
+      () => backupExistingNativeFile(unreadable, 'note.txt', 'exec_3'),
+      /lettura negata dal sistema/
+    );
+  });
+
+  await test('ZIP: una selezione enorme viene rifiutata con un messaggio chiaro', async () => {
+    const huge = {
+      ...file, id: 'huge', size: 2 * 1024 ** 3, depth: 0,
+      calculatedDestination: 'Dest/huge.bin', calculatedFilename: 'huge.bin',
+      selectedForAction: true, matchesFilter: true, matchedRules: [], unmatchedRules: [],
+    } as FileItem;
+    await assert.rejects(
+      () => exportMovedZip([huge], 'Dest'),
+      /troppo grande per un archivio ZIP in memoria/
+    );
   });
 
   const serverSource: FolderSource = {

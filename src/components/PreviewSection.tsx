@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldAlert,
   ArrowRight,
@@ -38,6 +38,11 @@ interface PreviewSectionProps {
   blockingIssue?: string | null;
   diskWarning?: string | null;
 }
+
+// Con decine di migliaia di file la tabella bloccherebbe il browser: si
+// disegnano solo le prime righe, mentre conteggi, selezioni ed esecuzione
+// restano sull'elenco completo.
+const PREVIEW_PAGE_SIZE = 250;
 
 function getFileIcon(ext: string) {
   const clean = ext.replace(/^\./, '').toLowerCase();
@@ -77,6 +82,7 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [actionAlert, setActionAlert] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(PREVIEW_PAGE_SIZE);
 
   // Filtered files according to matching criteria and search query
   const matchedFiles = useMemo(() => files.filter((f) => f.matchesFilter), [files]);
@@ -97,6 +103,16 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
         f.calculatedDestination.toLowerCase().includes(q)
     );
   }, [tab, files, matchedFiles, excludedFiles, searchQuery]);
+
+  // Cambiare scheda, ricerca o cartella riparte dalla prima pagina
+  useEffect(() => {
+    setVisibleCount(PREVIEW_PAGE_SIZE);
+  }, [tab, searchQuery, files]);
+
+  const visibleFiles = useMemo(
+    () => activeFileList.slice(0, visibleCount),
+    [activeFileList, visibleCount]
+  );
 
   // Selected for execution count (i file che saranno saltati non si contano)
   const filesToMove = useMemo(
@@ -374,7 +390,7 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
                   </td>
                 </tr>
               ) : (
-                activeFileList.map((file) => {
+                visibleFiles.map((file) => {
                   const isExpanded = expandedId === file.id;
 
                   return (
@@ -508,6 +524,23 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
             </tbody>
           </table>
         </div>
+
+        {/* Elenco troncato: le operazioni coinvolgono comunque tutti i file */}
+        {activeFileList.length > visibleFiles.length && (
+          <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+            <span>
+              Mostrati {visibleFiles.length} di {activeFileList.length} file. Conteggi, selezioni
+              ed esecuzione considerano comunque l&apos;intero elenco.
+            </span>
+            <button
+              type="button"
+              onClick={() => setVisibleCount((count) => count + PREVIEW_PAGE_SIZE)}
+              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              Mostra altri {Math.min(PREVIEW_PAGE_SIZE, activeFileList.length - visibleFiles.length)} file
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Execution Actions Bottom Section */}

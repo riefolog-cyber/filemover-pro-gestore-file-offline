@@ -27,6 +27,7 @@ import {
   UndoExecutionResponse,
 } from './types/fileMover';
 import {
+  backupExistingNativeFile,
   calculateBaseDestination,
   calculateDestination,
   evaluateFileFilter,
@@ -685,7 +686,12 @@ export default function App() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
+      // Senza questo avviso un archivio rifiutato (troppo grande) sembrerebbe
+      // un clic senza effetto.
       console.error('Errore creazione ZIP:', err);
+      setNativeErrorNotice(
+        `Archivio ZIP non creato: ${(err as Error)?.message || 'errore sconosciuto'}`
+      );
     }
   };
 
@@ -964,6 +970,14 @@ export default function App() {
             throw new Error('Contenuto file non disponibile nel browser (ricarica la cartella di origine).');
           }
 
+          // In modalità nativa non esiste un registro di annullamento: prima di
+          // sovrascrivere, il file presente viene copiato in una sottocartella di
+          // backup, come fa già il percorso via server.
+          let backupPath: string | null = null;
+          if (settings.conflictResolution === 'overwrite') {
+            backupPath = await backupExistingNativeFile(targetDir, fileName, executionId);
+          }
+
           const newFileHandle = await targetDir.getFileHandle(fileName, { create: true });
           const writable = await newFileHandle.createWritable();
           await writable.write(blobData);
@@ -974,7 +988,11 @@ export default function App() {
             try {
               await removeSourceEntry(source.handle, file.relativePath);
             } catch (delErr) {
-              console.warn('Impossibile eliminare file originale:', delErr);
+              // La copia è riuscita ma l'originale è ancora al suo posto:
+              // dichiarare "spostato" nasconderebbe un doppione all'utente.
+              throw new Error(
+                `Copia riuscita ma rimozione dell'originale non riuscita: ${(delErr as Error)?.message || 'errore sconosciuto'}`
+              );
             }
           }
 
@@ -988,7 +1006,9 @@ export default function App() {
             destPath: resolvedDest,
             action: settings.operation,
             status: 'success',
-            message: `${isMove ? 'Spostato fisicamente su disco in' : 'Copiato fisicamente su disco in'} ${resolvedDest}`,
+            message: `${isMove ? 'Spostato fisicamente su disco in' : 'Copiato fisicamente su disco in'} ${resolvedDest}${
+              backupPath ? ` (versione precedente salvata in ${backupPath})` : ''
+            }`,
           });
         }
       } catch (err: unknown) {
