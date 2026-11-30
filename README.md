@@ -80,6 +80,8 @@ A operazione completata: barra di avanzamento, registro per-file e **report CSV*
 
 Dalla modale di esecuzione puoi sempre ripiegare su ZIP o script.
 
+Gli script generati trattano i nomi come testo letterale: il `.ps1` viene scritto in **UTF-8 con BOM** (senza, Windows PowerShell 5.1 leggerebbe gli accenti come `cp1252` e non troverebbe più i file), il `.sh` protegge `$`, backtick e apici e antepone `--` ai percorsi, il `.bat` raddoppia le `%` e non passa i percorsi come argomenti di `CALL` (che li riespanderebbe, trasformando `sconto 100%.pdf` in `sconto 100.pdf`).
+
 ---
 
 ## 4. Struttura del progetto
@@ -101,8 +103,10 @@ src/                    Frontend React + TypeScript + Tailwind
                         HistoryPanel
   utils/fileSystem.ts   Filtri, calcolo destinazioni, scan, script, ZIP
   types/fileMover.ts    Tipi condivisi
-tests/smoke.test.ts     Regressioni: conflitti, preflight, script, API server,
-                        registro persistente e annullamento
+tests/smoke.test.ts     Regressioni: conflitti, preflight, API server, registro
+                        persistente e annullamento
+tests/scripts.test.ts   Script .ps1/.sh/.bat: escaping dei nomi difficili e
+                        (dove possibile) esecuzione reale su file temporanei
 ```
 
 API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`, `GET /api/history`, `POST /api/undo`. `/api/execute` accetta solo `operation` uguale a `move`/`copy` e `conflictResolution` uguale a `rename`/`overwrite`/`skip` (400 altrimenti), richiede percorsi di origine assoluti e un nome file nel percorso di destinazione; i nomi riservati di Windows (`CON`, `NUL`, `COM1`…) vengono rifiutati e un endpoint inesistente risponde 404.
@@ -147,7 +151,7 @@ Requisiti: Node.js ≥ 18. `bun install` funziona come alternativa a `npm instal
 | `npm start` | Produzione senza dipendenze (`server.js` puro) |
 | `npm run build` | Build frontend + rigenera `AVVIA_FILEMOVER.html` (Windows/Mac/Linux) |
 | `npm run lint` | Controllo tipi (`tsc --noEmit`) |
-| `npm test` | Test di regressione (con Node; con Bun usa `bun run test:bun`) |
+| `npm test` | Test di regressione + test degli script generati (con Bun usa `bun run test:bun`) |
 
 La CI GitHub Actions (`.github/workflows/ci.yml`) esegue tipi, test e build e fallisce se `AVVIA_FILEMOVER.html` non corrisponde ai sorgenti.
 

@@ -10,8 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/smoke.test.ts",
-    "test:bun": "bun tests/smoke.test.ts"
+    "test": "tsx tests/smoke.test.ts && tsx tests/scripts.test.ts",
+    "test:bun": "bun tests/smoke.test.ts && bun tests/scripts.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

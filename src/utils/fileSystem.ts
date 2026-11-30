@@ -634,7 +634,10 @@ export function generatePowerShellScript(
   });
 
   lines.push(`Write-Host "Operazione completata con successo!" -ForegroundColor Green`);
-  return lines.join('\r\n');
+  // Windows PowerShell 5.1 (quello del doppio clic) legge i .ps1 senza BOM
+  // come cp1252: "Città.pdf" diventerebbe "CittÃ .pdf" e il file non verrebbe
+  // trovato. Il BOM è l'unico modo per imporre UTF-8.
+  return '\uFEFF' + lines.join('\r\n');
 }
 
 /**
@@ -691,15 +694,16 @@ export function generateBashScript(
 
     // Su macOS/Linux un nome file puo' contenere a capo: nel commento va appiattito
     lines.push(`# [${index + 1}/${files.length}] ${file.name.replace(/[\r\n]+/g, ' ')}`);
-    lines.push(`mkdir -p "${destDir}"`);
+    lines.push(`mkdir -p -- "${destDir}"`);
     lines.push(`final=$(resolve_target "${destRelative}" "${conflictMode}")`);
     lines.push(`if [ -z "$final" ]; then`);
     lines.push(`  echo "[SKIP] ${displayName} (già presente)"`);
     lines.push(`elif [ -f "${srcRoot}/${srcRelative}" ]; then`);
-    lines.push(`  ${verbCmd} "${srcRoot}/${srcRelative}" "$final"`);
+    // "--": un percorso che inizia con "-" non deve diventare un'opzione.
+    lines.push(`  ${verbCmd} -- "${srcRoot}/${srcRelative}" "$final"`);
     lines.push(`  echo "[OK] ${displayName} -> $final"`);
     lines.push(`elif [ -f "${srcRelative}" ]; then`);
-    lines.push(`  ${verbCmd} "${srcRelative}" "$final"`);
+    lines.push(`  ${verbCmd} -- "${srcRelative}" "$final"`);
     lines.push(`  echo "[OK] ${displayName} -> $final"`);
     lines.push(`else`);
     lines.push(`  echo "[AVVISO] File origine non trovato: ${srcRoot}/${srcRelative}"`);
@@ -738,9 +742,9 @@ export function generateBatchScript(
     `goto :FM_MAIN`,
     ``,
     `REM Rispetta la strategia di conflitto scelta nell'anteprima`,
+    `REM Il percorso arriva in FM_PATH: passarlo come argomento a CALL`,
+    `REM farebbe riespandere le percentuali ("100%%.pdf" diventerebbe "100.pdf").`,
     `:FM_RESOLVE`,
-    `set "FM_PATH=%~1"`,
-    `set "FM_MODE=%~2"`,
     `set "FM_RESULT="`,
     `if "%FM_MODE%"=="skip" if exist "%FM_PATH%" goto :eof`,
     `if "%FM_MODE%"=="overwrite" goto :FM_RESULT_SET`,
@@ -773,7 +777,9 @@ export function generateBatchScript(
     lines.push(`set "FM_TARGET=${destRelative}"`);
     lines.push(`set "FM_DESTDIR=${destDir}"`);
     lines.push(`if not exist "%FM_DESTDIR%" mkdir "%FM_DESTDIR%"`);
-    lines.push(`call :FM_RESOLVE "%FM_TARGET%" "${conflictMode}"`);
+    lines.push(`set "FM_PATH=%FM_TARGET%"`);
+    lines.push(`set "FM_MODE=${conflictMode}"`);
+    lines.push(`call :FM_RESOLVE`);
     lines.push(`set "FM_FINAL=%FM_RESULT%"`);
     // Niente blocchi ( ... ) else ( ... ): un nome con parentesi come
     // "file (1).pdf" chiude il blocco in anticipo per il parser di cmd.exe.
