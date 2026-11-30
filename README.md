@@ -89,19 +89,26 @@ AVVIA_FILEMOVER.bat     Avvio automatico Windows (Node opzionale)
 AVVIA_FILEMOVER.sh      Avvio automatico Mac/Linux
 AVVIA_FILEMOVER.html    App autonoma single-file (senza Node)
 server.js               Server standalone zero-dipendenze (npm start / .bat / .sh)
+historyStore.js         Registro persistente delle esecuzioni e annullamento
 server.ts               Server di sviluppo Express + Vite HMR (npm run dev)
                         I due server espongono le stesse API: se modifichi un
                         endpoint, riporta la modifica anche nell'altro.
 src/                    Frontend React + TypeScript + Tailwind
   components/           Header, FolderSelector, CriteriaPanel,
                         DestinationSettingsPanel, PreviewSection,
-                        ExecutionModal, ScriptModal, OfflineBanner
+                        ExecutionModal, ScriptModal, OfflineBanner,
+                        HistoryPanel
   utils/fileSystem.ts   Filtri, calcolo destinazioni, scan, script, ZIP
   types/fileMover.ts    Tipi condivisi
-tests/smoke.test.ts     Regressioni: conflitti, preflight, script, API server
+tests/smoke.test.ts     Regressioni: conflitti, preflight, script, API server,
+                        registro persistente e annullamento
 ```
 
-API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`.
+API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`, `GET /api/history`, `POST /api/undo`.
+
+### Registro e annullamento
+
+Il server locale salva in `~/.filemover-pro/history.json` (sovrascrivibile con `FILEMOVER_HISTORY_FILE`) le ultime 20 esecuzioni. Nella sezione "5. Registro Operazioni" puoi annullare l'ultima: i file spostati tornano nella posizione originale (con un suffisso se il nome è già occupato), mentre le copie vengono eliminate solo se non sono state modificate dopo la copia. Il registro resta disponibile dopo il riavvio; con la sola versione HTML senza server l'annullamento non è disponibile. Le operazioni eseguite con "Sovrascrivi" non possono recuperare il contenuto precedente del file sovrascritto.
 
 ---
 
@@ -141,7 +148,7 @@ Requisiti: Node.js ≥ 18. `bun install` funziona come alternativa a `npm instal
 | `npm run lint` | Controllo tipi (`tsc --noEmit`) |
 | `npm test` | Test di regressione (con Node; con Bun usa `bun run test:bun`) |
 
-Variabili d'ambiente (vedi `.env.example`): `PORT` (default 3000), `HOST` (default `127.0.0.1`: il server ascolta solo su questo PC; impostalo a `0.0.0.0` solo se ti serve l'accesso dalla rete, autorizzando poi gli host con `FILEMOVER_ALLOWED_HOSTS`), `NODE_ENV` (`production` = serve `dist/`, altrimenti middleware Vite — solo `server.ts`). Le API rifiutano richieste da origini/host non autorizzati e la scansione è limitata a 32 livelli e 50.000 file per sicurezza.
+Variabili d'ambiente (vedi `.env.example`): `PORT` (default 3000), `HOST` (default `127.0.0.1`: il server ascolta solo su questo PC; impostalo a `0.0.0.0` solo se ti serve l'accesso dalla rete, autorizzando poi gli host con `FILEMOVER_ALLOWED_HOSTS`), `NODE_ENV` (`production` = serve `dist/`, altrimenti middleware Vite — solo `server.ts`), `FILEMOVER_HISTORY_FILE` (percorso del registro operazioni). Le API rifiutano richieste da origini/host non autorizzati e la scansione è limitata a 32 livelli e 50.000 file per sicurezza.
 
 ---
 

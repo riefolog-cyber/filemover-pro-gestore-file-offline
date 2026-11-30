@@ -15,6 +15,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { exec } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createHistoryStore } from './historyStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -120,6 +121,18 @@ async function copyVerified(srcPath, targetPath) {
     await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
   }
 }
+
+// Registro persistente delle esecuzioni: consente di annullare l'ultima
+// operazione anche dopo aver chiuso e riaperto l'app. Il percorso è
+// sovrascrivibile (utile ai test) con FILEMOVER_HISTORY_FILE.
+const HISTORY_FILE = process.env.FILEMOVER_HISTORY_FILE
+  ? path.resolve(process.env.FILEMOVER_HISTORY_FILE)
+  : path.join(os.homedir(), '.filemover-pro', 'history.json');
+const historyStore = createHistoryStore({
+  filePath: HISTORY_FILE,
+  maxExecutions: 20,
+  copyVerified,
+});
 
 // Risolve un percorso relativo ricevuto dal client dentro la cartella di
 // destinazione: blocca "..", percorsi assoluti e lettere di unità Windows.
@@ -501,6 +514,32 @@ try {
     }
   }
 
+  // API 3c: registro delle ultime esecuzioni (per l'annullamento)
+  if (pathname === '/api/history' && req.method === 'GET') {
+    const requestUrl = new URL(req.url, 'http://localhost');
+    const limit = Number(requestUrl.searchParams.get('limit')) || 10;
+    sendJson(res, 200, { executions: historyStore.list(limit) });
+    return;
+  }
+
+  // API 3d: annulla l'ultima operazione registrata
+  if (pathname === '/api/undo' && req.method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const executionId =
+        body && typeof body.executionId === 'string' ? body.executionId : '';
+      const result = await historyStore.undoLatest(executionId);
+      if (result.error) {
+        sendJson(res, result.status || 409, { error: result.error });
+        return;
+      }
+      sendJson(res, 200, { success: true, ...result });
+    } catch (err) {
+      sendJson(res, 500, { error: err.message });
+    }
+    return;
+  }
+
   // API 4: /api/execute
   if (pathname === '/api/execute' && req.method === 'POST') {
     try {
@@ -521,6 +560,11 @@ try {
         sendJson(res, 400, { error: 'Elenco file non valido' });
         return;
       }
+
+      const executionId =
+        typeof body.executionId === 'string' && body.executionId
+          ? body.executionId
+          : `exec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
       const resolvedDest = path.resolve(destFolder);
       if (!fs.existsSync(resolvedDest)) {
@@ -635,8 +679,39 @@ try {
         }
       }
 
+      // Registro persistente: solo i file scritti davvero e ancora presenti.
+      const undoableItems = [];
+      for (const result of results) {
+        if (result.status !== 'success' || !result.destPath) continue;
+        try {
+          const stat = await fs.promises.stat(result.destPath);
+          undoableItems.push({
+            sourcePath: result.sourcePath,
+            destPath: result.destPath,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+          });
+        } catch {
+          undoableItems.push({
+            sourcePath: result.sourcePath,
+            destPath: result.destPath,
+            size: null,
+            mtimeMs: null,
+          });
+        }
+      }
+      if (undoableItems.length > 0) {
+        historyStore.record({
+          executionId,
+          operation: operation === 'move' ? 'move' : 'copy',
+          destFolder: resolvedDest,
+          items: undoableItems,
+        });
+      }
+
       sendJson(res, 200, {
         success: true,
+        executionId,
         total: safeItems.length,
         truncated: items.length > safeItems.length,
         successCount,

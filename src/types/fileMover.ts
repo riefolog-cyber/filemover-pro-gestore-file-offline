@@ -137,6 +137,32 @@ export interface ExecutionProgress {
   logs: ExecutionLogEntry[];
 }
 
+export interface ExecutionHistoryEntry {
+  id: string;
+  createdAt: string;
+  operation: OperationAction;
+  destFolder: string;
+  fileCount: number;
+  undone: boolean;
+  undoneAt?: string | null;
+}
+
+export interface UndoExecutionResponse {
+  success: boolean;
+  executionId: string;
+  restoredCount: number;
+  removedCount: number;
+  skippedCount: number;
+  errorCount: number;
+  results?: Array<{
+    sourcePath: string;
+    destPath: string;
+    status: 'restored' | 'removed' | 'skipped' | 'error';
+    message: string;
+  }>;
+  error?: string;
+}
+
 export interface ExecutionLogEntry {
   id: string;
   timestamp: string;

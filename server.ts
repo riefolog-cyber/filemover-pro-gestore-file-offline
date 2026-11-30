@@ -17,6 +17,7 @@ import fs from 'fs';
 import os from 'os';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import { createHistoryStore } from './historyStore.js';
 
 const execAsync = promisify(exec);
 const isProd = process.env.NODE_ENV === 'production';
@@ -92,6 +93,17 @@ async function copyVerified(srcPath: string, targetPath: string): Promise<void> 
     await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
   }
 }
+
+// Registro persistente delle esecuzioni: consente di annullare l'ultima
+// operazione anche dopo aver chiuso e riaperto l'app.
+const HISTORY_FILE = process.env.FILEMOVER_HISTORY_FILE
+  ? path.resolve(process.env.FILEMOVER_HISTORY_FILE)
+  : path.join(os.homedir(), '.filemover-pro', 'history.json');
+const historyStore = createHistoryStore({
+  filePath: HISTORY_FILE,
+  maxExecutions: 20,
+  copyVerified,
+});
 
 // Risolve un percorso relativo ricevuto dal client dentro la cartella di
 // destinazione: blocca "..", percorsi assoluti e lettere di unità Windows.
@@ -483,6 +495,38 @@ try {
     }
   });
 
+  // API 3c: registro delle ultime esecuzioni (per l'annullamento)
+  app.get('/api/history', (req, res) => {
+    const limit = Number(req.query.limit) || 10;
+    res.json({ executions: historyStore.list(limit) });
+  });
+
+  // API 3d: annulla l'ultima operazione registrata
+  app.post('/api/undo', async (req, res) => {
+    try {
+      const { executionId } = req.body as { executionId?: string };
+      const result = (await historyStore.undoLatest(
+        typeof executionId === 'string' ? executionId : ''
+      )) as {
+        error?: string;
+        status?: number;
+        executionId?: string;
+        restoredCount?: number;
+        removedCount?: number;
+        skippedCount?: number;
+        errorCount?: number;
+        results?: unknown[];
+      };
+      if (result.error) {
+        return res.status(result.status || 409).json({ error: result.error });
+      }
+      res.json({ success: true, ...result });
+    } catch (err) {
+      console.error('undo error:', err);
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   // API 4: Real physical move/copy operation directly on disk
   app.post('/api/execute', async (req, res) => {
     try {
@@ -499,6 +543,7 @@ try {
           sourceFullPath: string;
           destRelativePath: string;
         }>;
+        executionId?: string;
       } = req.body;
 
       if (!destFolder || typeof destFolder !== 'string') {
@@ -508,6 +553,11 @@ try {
       if (!Array.isArray(items)) {
         return res.status(400).json({ error: 'Elenco file non valido' });
       }
+
+      const executionId =
+        typeof req.body.executionId === 'string' && req.body.executionId
+          ? req.body.executionId
+          : `exec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
       const resolvedDest = path.resolve(destFolder);
       // Ensure base destination folder exists
@@ -629,8 +679,44 @@ try {
         }
       }
 
+      // Registro persistente: solo i file scritti davvero e ancora presenti.
+      const undoableItems: Array<{
+        sourcePath: string;
+        destPath: string;
+        size: number | null;
+        mtimeMs: number | null;
+      }> = [];
+      for (const result of results) {
+        if (result.status !== 'success' || !result.destPath) continue;
+        try {
+          const stat = await fs.promises.stat(result.destPath);
+          undoableItems.push({
+            sourcePath: result.sourcePath,
+            destPath: result.destPath,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+          });
+        } catch {
+          undoableItems.push({
+            sourcePath: result.sourcePath,
+            destPath: result.destPath,
+            size: null,
+            mtimeMs: null,
+          });
+        }
+      }
+      if (undoableItems.length > 0) {
+        historyStore.record({
+          executionId,
+          operation: operation === 'move' ? 'move' : 'copy',
+          destFolder: resolvedDest,
+          items: undoableItems,
+        });
+      }
+
       res.json({
         success: true,
+        executionId,
         total: safeItems.length,
         truncated: items.length > safeItems.length,
         successCount,

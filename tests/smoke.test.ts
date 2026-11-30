@@ -34,6 +34,8 @@ import {
 } from '../src/utils/executionMode';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Registro isolato: i test non devono toccare la cronologia reale dell'utente.
+const historyFile = path.join(os.tmpdir(), `fm-history-${process.pid}-${Date.now()}.json`);
 let passed = 0;
 let failed = 0;
 
@@ -298,7 +300,7 @@ async function serverTests() {
   const port = 39000 + Math.floor(Math.random() * 1000);
   const base = `http://127.0.0.1:${port}`;
   const server = spawn(process.execPath, [path.join(root, 'server.js')], {
-    env: { ...process.env, PORT: String(port) },
+    env: { ...process.env, PORT: String(port), FILEMOVER_HISTORY_FILE: historyFile },
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -411,14 +413,169 @@ async function serverTests() {
       assert.equal(nullItem.errorCount, 1);
     });
 
+    await test('registro: copia annullabile elimina solo la copia', async () => {
+      const copySrc = path.join(src, 'copia.txt');
+      fs.writeFileSync(copySrc, 'copia');
+      const id = 'test-copy-undo';
+      const run = await (await post(`${base}/api/execute`, {
+        executionId: id, operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: copySrc, destRelativePath: 'copia.txt' }],
+      })).json();
+      assert.equal(run.successCount, 1, JSON.stringify(run.results));
+
+      const history = await (await fetch(`${base}/api/history`)).json();
+      const entry = history.executions.find((e: { id: string }) => e.id === id);
+      assert.ok(entry, 'esecuzione non registrata');
+      assert.equal(entry.fileCount, 1);
+      assert.equal(entry.undone, false);
+
+      const undo = await (await post(`${base}/api/undo`, { executionId: id })).json();
+      assert.equal(undo.errorCount, 0, JSON.stringify(undo.results));
+      assert.equal(undo.removedCount, 1);
+      assert.equal(fs.existsSync(path.join(dst, 'copia.txt')), false);
+      assert.equal(fs.readFileSync(copySrc, 'utf8'), 'copia');
+
+      const after = await (await fetch(`${base}/api/history`)).json();
+      assert.equal(after.executions.find((e: { id: string }) => e.id === id).undone, true);
+    });
+
+    await test('registro: annullare uno spostamento riporta il file in origine', async () => {
+      const moveSrc = path.join(src, 'sposta.txt');
+      fs.writeFileSync(moveSrc, 'sposta');
+      const id = 'test-move-undo';
+      const run = await (await post(`${base}/api/execute`, {
+        executionId: id, operation: 'move', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: moveSrc, destRelativePath: 'sposta.txt' }],
+      })).json();
+      assert.equal(run.successCount, 1, JSON.stringify(run.results));
+      assert.equal(fs.existsSync(moveSrc), false);
+      assert.equal(fs.existsSync(path.join(dst, 'sposta.txt')), true);
+
+      const undo = await (await post(`${base}/api/undo`, { executionId: id })).json();
+      assert.equal(undo.errorCount, 0, JSON.stringify(undo.results));
+      assert.equal(undo.restoredCount, 1);
+      assert.equal(fs.readFileSync(moveSrc, 'utf8'), 'sposta');
+      assert.equal(fs.existsSync(path.join(dst, 'sposta.txt')), false);
+    });
+
+    await test('registro: una copia modificata non viene eliminata', async () => {
+      const modSrc = path.join(src, 'mod.txt');
+      fs.writeFileSync(modSrc, 'aaaa');
+      const id = 'test-copy-modified';
+      const run = await (await post(`${base}/api/execute`, {
+        executionId: id, operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: modSrc, destRelativePath: 'mod.txt' }],
+      })).json();
+      assert.equal(run.successCount, 1, JSON.stringify(run.results));
+      fs.writeFileSync(path.join(dst, 'mod.txt'), 'bbbbbbbb');
+
+      const undo = await (await post(`${base}/api/undo`, { executionId: id })).json();
+      assert.equal(undo.errorCount, 0, JSON.stringify(undo.results));
+      assert.equal(undo.skippedCount, 1);
+      assert.equal(fs.existsSync(path.join(dst, 'mod.txt')), true);
+    });
+
+    await test('registro: rifiuta id diverso dall\'ultima operazione', async () => {
+      const idleSrc = path.join(src, 'resta.txt');
+      fs.writeFileSync(idleSrc, 'resta');
+      const run = await (await post(`${base}/api/execute`, {
+        executionId: 'test-latest', operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: idleSrc, destRelativePath: 'resta.txt' }],
+      })).json();
+      assert.equal(run.successCount, 1, JSON.stringify(run.results));
+
+      const stale = await post(`${base}/api/undo`, { executionId: 'test-copy-undo' });
+      assert.equal(stale.status, 409);
+    });
+
     fs.rmSync(tmp, { recursive: true, force: true });
   } finally {
     server.kill('SIGKILL');
   }
 }
 
+async function startTestServer(port: number) {
+  const proc = spawn(process.execPath, [path.join(root, 'server.js')], {
+    env: { ...process.env, PORT: String(port), FILEMOVER_HISTORY_FILE: historyFile },
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  proc.stdout.on('data', (d) => (output += d));
+  proc.stderr.on('data', (d) => (output += d));
+  let ready = false;
+  for (let i = 0; i < 40; i++) {
+    try {
+      if ((await fetch(`http://127.0.0.1:${port}/api/status`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return { proc, ready, output: () => output };
+}
+
+/** Il registro deve sopravvivere alla chiusura del processo del server. */
+async function persistenceTests() {
+  const firstPort = 41000 + Math.floor(Math.random() * 400);
+  const secondPort = firstPort + 500;
+  const firstBase = `http://127.0.0.1:${firstPort}`;
+  const secondBase = `http://127.0.0.1:${secondPort}`;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fm-persist-'));
+  const src = path.join(tmp, 'src');
+  const dst = path.join(tmp, 'dst');
+  fs.mkdirSync(src, { recursive: true });
+  fs.writeFileSync(path.join(src, 'persist.txt'), 'persist');
+
+  let first: Awaited<ReturnType<typeof startTestServer>> | null = null;
+  try {
+    first = await startTestServer(firstPort);
+    await test('registro: voce salvata su disco', async () => {
+      assert.equal(first!.ready, true, first!.output().trim());
+      const run = await (await fetch(`${firstBase}/api/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          executionId: 'test-persist', operation: 'copy', conflictResolution: 'rename',
+          destFolder: dst,
+          items: [{ sourceFullPath: path.join(src, 'persist.txt'), destRelativePath: 'persist.txt' }],
+        }),
+      })).json();
+      assert.equal(run.successCount, 1, JSON.stringify(run.results));
+      assert.equal(fs.existsSync(historyFile), true);
+    });
+  } finally {
+    first?.proc.kill('SIGKILL');
+  }
+
+  const second = await startTestServer(secondPort);
+  try {
+    await test('registro: disponibile dopo il riavvio e annullabile', async () => {
+      assert.equal(second.ready, true, second.output().trim());
+      const history = await (await fetch(`${secondBase}/api/history`)).json();
+      assert.ok(
+        history.executions.find((e: { id: string }) => e.id === 'test-persist'),
+        'voce non trovata dopo il riavvio'
+      );
+      const undo = await (await fetch(`${secondBase}/api/undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ executionId: 'test-persist' }),
+      })).json();
+      assert.equal(undo.errorCount, 0, JSON.stringify(undo.results));
+      assert.equal(fs.existsSync(path.join(dst, 'persist.txt')), false);
+    });
+  } finally {
+    second.proc.kill('SIGKILL');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 await clientTests();
 await generatedScriptTests();
 await serverTests();
+await persistenceTests();
+fs.rmSync(historyFile, { force: true });
 console.log(`\n${passed}/${passed + failed} test superati`);
 process.exit(failed ? 1 : 0);

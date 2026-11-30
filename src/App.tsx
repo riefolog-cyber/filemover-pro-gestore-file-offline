@@ -12,6 +12,7 @@ import { DestinationSettingsPanel } from './components/DestinationSettingsPanel'
 import { PreviewSection } from './components/PreviewSection';
 import { ExecutionModal } from './components/ExecutionModal';
 import { ScriptModal } from './components/ScriptModal';
+import { HistoryPanel } from './components/HistoryPanel';
 import {
   DestinationSettings,
   ExecutionLogEntry,
@@ -21,6 +22,8 @@ import {
   FolderDestination,
   FolderSource,
   ServerStatus,
+  ExecutionHistoryEntry,
+  UndoExecutionResponse,
 } from './types/fileMover';
 import {
   calculateBaseDestination,
@@ -120,6 +123,11 @@ export default function App() {
   // Dopo un'esecuzione la destinazione è cambiata: forza un nuovo preflight
   // anche se l'elenco dei percorsi pianificati è identico al precedente.
   const [conflictRefresh, setConflictRefresh] = useState(0);
+  // Registro persistente delle esecuzioni (solo con server locale)
+  const [historyEntries, setHistoryEntries] = useState<ExecutionHistoryEntry[]>([]);
+  const [isUndoing, setIsUndoing] = useState(false);
+  const [historyNotice, setHistoryNotice] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   // Server direct disk status
   const [serverStatus, setServerStatus] = useState<ServerStatus>({ connected: false });
@@ -163,6 +171,27 @@ export default function App() {
     };
   }, []);
 
+  // Registro operazioni: il server locale lo conserva su disco.
+  const refreshHistory = useCallback(async () => {
+    if (!serverStatus.connected) {
+      setHistoryEntries([]);
+      return;
+    }
+    try {
+      const res = await fetch('/api/history?limit=10');
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.executions)) {
+        setHistoryEntries(data.executions as ExecutionHistoryEntry[]);
+      }
+    } catch {
+      // Registro non disponibile: la sezione mostra lo stato vuoto.
+    }
+  }, [serverStatus.connected]);
+
+  useEffect(() => {
+    void refreshHistory();
+  }, [refreshHistory]);
+
   const [isBrowsingSource, setIsBrowsingSource] = useState(false);
   const [isBrowsingDest, setIsBrowsingDest] = useState(false);
 
@@ -186,6 +215,8 @@ export default function App() {
     setDiskConflicts(new Set());
     setConflictRefresh((n) => n + 1);
     setExecutionBlockedReason(null);
+    setHistoryNotice(null);
+    setHistoryError(null);
     setExecutionProgress(EMPTY_PROGRESS);
     setIsExecuting(false);
     setShowExecutionModal(false);
@@ -263,6 +294,56 @@ export default function App() {
       }
     } catch (err) {
       setNativeErrorNotice((err as Error).message);
+    }
+  };
+
+  // Annulla l'ultima operazione registrata (spostamenti e copie).
+  const handleUndoLastOperation = async (entry: ExecutionHistoryEntry) => {
+    const isMove = entry.operation === 'move';
+    const confirmed = window.confirm(
+      `Annullare l'ultima ${isMove ? 'operazione di spostamento' : 'operazione di copia'} (${entry.fileCount} file)?\n\n` +
+        (isMove
+          ? 'I file torneranno nella cartella di origine; se il nome è già occupato verrà aggiunto un suffisso.'
+          : 'Le copie verranno eliminate solo se non sono state modificate dopo la copia.')
+    );
+    if (!confirmed) return;
+
+    setIsUndoing(true);
+    setHistoryNotice(null);
+    setHistoryError(null);
+    let changed = false;
+    try {
+      const res = await fetch('/api/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ executionId: entry.id }),
+      });
+      const data = (await res.json()) as UndoExecutionResponse;
+      if (!res.ok) {
+        setHistoryError(data.error || 'Annullamento non riuscito.');
+        return;
+      }
+      changed = true;
+      const parts = [
+        data.restoredCount ? `${data.restoredCount} file ripristinati` : '',
+        data.removedCount ? `${data.removedCount} copie rimosse` : '',
+        data.skippedCount ? `${data.skippedCount} saltati` : '',
+        data.errorCount ? `${data.errorCount} errori` : '',
+      ].filter(Boolean);
+      setHistoryNotice(
+        `Annullamento completato: ${parts.join(', ') || 'nessuna modifica necessaria'}.`
+      );
+      const firstError = data.results?.find((r) => r.status === 'error');
+      if (firstError) setHistoryError(firstError.message);
+    } catch (err) {
+      setHistoryError((err as Error).message);
+    } finally {
+      setIsUndoing(false);
+      await refreshHistory();
+      if (changed && source?.fullPath) {
+        await loadFolderFromDisk(source.fullPath);
+      }
+      setConflictRefresh((n) => n + 1);
     }
   };
 
@@ -583,6 +664,14 @@ export default function App() {
       }
     }
     setExecutionBlockedReason(null);
+    setHistoryNotice(null);
+    setHistoryError(null);
+
+    // Raggruppa le singole richieste in un'unica voce del registro.
+    const executionId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `exec_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
     cancelRequestRef.current = false;
     setIsExecuting(true);
@@ -624,6 +713,7 @@ export default function App() {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
+                executionId,
                 operation: settings.operation,
                 conflictResolution: settings.conflictResolution,
                 destFolder,
@@ -700,6 +790,7 @@ export default function App() {
           isComplete: true,
           currentFileName: cancelled ? 'Operazione annullata' : 'Completato con successo',
         }));
+        await refreshHistory();
 
         // If move was selected, reload the source directory so moved files disappear
         if (settings.operation === 'move' && source?.fullPath) {
@@ -721,6 +812,7 @@ export default function App() {
               ? 'Operazione interrotta: server locale non raggiungibile'
               : 'Server locale non raggiungibile: nessun file modificato',
         }));
+        await refreshHistory();
         if (processedByServer > 0 && settings.operation === 'move' && source?.fullPath) {
           await loadFolderFromDisk(source.fullPath);
         }
@@ -940,6 +1032,18 @@ export default function App() {
           isExecuting={isExecuting}
           blockingIssue={blockingIssue}
         />
+
+        {/* 5. REGISTRO PERSISTENTE E ANNULLAMENTO */}
+        {serverStatus.connected && (
+          <HistoryPanel
+            executions={historyEntries}
+            isBusy={isUndoing}
+            notice={historyNotice}
+            error={historyError}
+            onUndo={handleUndoLastOperation}
+            onRefresh={refreshHistory}
+          />
+        )}
       </main>
 
       {/* MODALE DI ESECUZIONE FISICA SUL DISCO */}
