@@ -429,6 +429,31 @@ async function serverTests() {
       assert.equal(nullItem.errorCount, 1);
     });
 
+    await test('scan di un file e API sconosciuta rispondono con un errore esplicito', async () => {
+      // Un file al posto della cartella non deve produrre un elenco vuoto.
+      const onFile = await post(`${base}/api/scan`, { folderPath: path.join(src, 'root.txt') });
+      assert.equal(onFile.status, 400);
+      const missing = await post(`${base}/api/scan`, { folderPath: path.join(tmp, 'non-esiste') });
+      assert.equal(missing.status, 404);
+
+      const unknown = await post(`${base}/api/non-esiste`, {});
+      assert.equal(unknown.status, 404);
+      assert.match((await unknown.json()).error, /API non trovata/);
+    });
+
+    await test('nomi riservati di Windows rifiutati prima di toccare il disco', async () => {
+      if (process.platform !== 'win32') return; // nomi validi su Linux/macOS
+      const run = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: path.join(src, 'root.txt'), destRelativePath: 'CON.txt' }],
+      })).json();
+      assert.equal(run.errorCount, 1);
+      assert.match(run.results[0].message, /nome riservato/);
+
+      const created = await post(`${base}/api/create-dir`, { parentPath: tmp, folderName: 'aux' });
+      assert.equal(created.status, 400);
+    });
+
     await test('modalità non riconosciute vengono rifiutate senza toccare i file', async () => {
       const intatto = path.join(dst, 'intatto.txt');
       fs.writeFileSync(intatto, 'intatto');

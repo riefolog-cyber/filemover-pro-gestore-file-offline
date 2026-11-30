@@ -152,9 +152,17 @@ export default function App() {
   // Check if Native File System Access API is supported by the browser
   const isNativeSupported = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 
-  // Detect local server on startup
+  // Rileva il server locale all'avvio e, finché non risponde, riprova in
+  // background con attesa crescente: se il server parte dopo l'app (o viene
+  // riavviato) non serve ricaricare la pagina. Con l'HTML standalone ogni
+  // tentativo fallisce in silenzio e resta comunque la modalità senza server.
   useEffect(() => {
+    if (serverStatus.connected) return;
+
     let isMounted = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 3000;
+
     const checkServer = async () => {
       try {
         const res = await fetch('/api/status');
@@ -168,18 +176,22 @@ export default function App() {
               quickPaths: data.quickPaths,
             });
           }
+          return;
         }
       } catch {
-        if (isMounted) {
-          setServerStatus({ connected: false });
-        }
+        // Server non ancora raggiungibile: si riprova più tardi.
       }
+      if (!isMounted) return;
+      timer = setTimeout(checkServer, delay);
+      delay = Math.min(delay * 2, 30000);
     };
+
     checkServer();
     return () => {
       isMounted = false;
+      if (timer) clearTimeout(timer);
     };
-  }, []);
+  }, [serverStatus.connected]);
 
   // Registro operazioni: il server locale lo conserva su disco.
   const refreshHistory = useCallback(async () => {

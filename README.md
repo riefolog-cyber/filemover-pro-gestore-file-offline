@@ -89,11 +89,11 @@ AVVIA_FILEMOVER.bat     Avvio automatico Windows (Node opzionale)
 AVVIA_FILEMOVER.sh      Avvio automatico Mac/Linux
 AVVIA_FILEMOVER.html    App autonoma single-file (senza Node)
 server.js               Server standalone zero-dipendenze (npm start / .bat / .sh)
+server.ts               Server di sviluppo Express + Vite HMR (npm run dev)
+apiCore.js              Logica condivisa delle API: gli endpoint si scrivono
+                        qui una volta sola, i due server fanno da trasporto
 historyStore.js         Registro persistente delle esecuzioni e annullamento
 fileSafety.js           Backup pre-sovrascrittura, scrivibilità e spazio libero
-server.ts               Server di sviluppo Express + Vite HMR (npm run dev)
-                        I due server espongono le stesse API: se modifichi un
-                        endpoint, riporta la modifica anche nell'altro.
 src/                    Frontend React + TypeScript + Tailwind
   components/           Header, FolderSelector, CriteriaPanel,
                         DestinationSettingsPanel, PreviewSection,
@@ -105,7 +105,7 @@ tests/smoke.test.ts     Regressioni: conflitti, preflight, script, API server,
                         registro persistente e annullamento
 ```
 
-API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`, `GET /api/history`, `POST /api/undo`. `/api/execute` accetta solo `operation` uguale a `move`/`copy` e `conflictResolution` uguale a `rename`/`overwrite`/`skip` (400 altrimenti), richiede percorsi di origine assoluti e un nome file nel percorso di destinazione.
+API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`, `GET /api/history`, `POST /api/undo`. `/api/execute` accetta solo `operation` uguale a `move`/`copy` e `conflictResolution` uguale a `rename`/`overwrite`/`skip` (400 altrimenti), richiede percorsi di origine assoluti e un nome file nel percorso di destinazione; i nomi riservati di Windows (`CON`, `NUL`, `COM1`…) vengono rifiutati e un endpoint inesistente risponde 404.
 
 ### Registro e annullamento
 
