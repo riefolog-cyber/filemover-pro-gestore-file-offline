@@ -471,6 +471,26 @@ function getScriptDestDir(calculatedDestination: string): string {
 }
 
 /**
+ * I nomi file finiscono dentro stringhe quotate negli script generati:
+ * senza escape un "$" o un backtick verrebbe interpretato dalla shell.
+ */
+
+/** PowerShell: dentro i doppi apici il backtick e' il carattere di escape */
+function psQuote(value: string): string {
+  return value.replace(/[`$"]/g, (ch) => `\`${ch}`);
+}
+
+/** Bash: dentro "..." vanno protetti \\ " $ e backtick */
+function shQuote(value: string): string {
+  return value.replace(/[\\"$`]/g, (ch) => `\\${ch}`);
+}
+
+/** Batch: "%" apre una variabile, "%%" produce un %% letterale */
+function batQuote(value: string): string {
+  return value.replace(/%/g, '%%');
+}
+
+/**
  * Generates an executable PowerShell script for Windows users to run locally
  * Uses -LiteralPath to avoid regex wildcard issues with brackets [ ] in filenames
  */
@@ -499,18 +519,20 @@ export function generatePowerShellScript(
   ];
 
   files.forEach((file, index) => {
-    const srcRelative = toWinPath(file.relativePath);
-    const destRelative = toWinPath(file.calculatedDestination);
-    const destDir = toWinPath(getScriptDestDir(file.calculatedDestination));
+    const srcRelative = psQuote(toWinPath(file.relativePath));
+    const destRelative = psQuote(toWinPath(file.calculatedDestination));
+    const destDir = psQuote(toWinPath(getScriptDestDir(file.calculatedDestination)));
+    const srcRoot = psQuote(sourceFolderName);
+    const displayName = psQuote(file.name);
 
     lines.push(`# [${index + 1}/${files.length}] ${file.name}`);
-    lines.push(`$Src = if ([System.IO.Path]::IsPathRooted("${sourceFolderName}\\${srcRelative}")) { "${sourceFolderName}\\${srcRelative}" } else { Join-Path $PSScriptRoot "${sourceFolderName}\\${srcRelative}" }`);
+    lines.push(`$Src = if ([System.IO.Path]::IsPathRooted("${srcRoot}\\${srcRelative}")) { "${srcRoot}\\${srcRelative}" } else { Join-Path $PSScriptRoot "${srcRoot}\\${srcRelative}" }`);
     lines.push(`$TargetDir = if ([System.IO.Path]::IsPathRooted("${destDir}")) { "${destDir}" } else { Join-Path $PSScriptRoot "${destDir}" }`);
     lines.push(`$TargetFile = if ([System.IO.Path]::IsPathRooted("${destRelative}")) { "${destRelative}" } else { Join-Path $PSScriptRoot "${destRelative}" }`);
     lines.push(`if (!(Test-Path -LiteralPath $TargetDir)) { New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null }`);
     lines.push(`if (Test-Path -LiteralPath $Src) {`);
     lines.push(`    ${verbCmd} -LiteralPath $Src -Destination $TargetFile -Force`);
-    lines.push(`    Write-Host "[OK] ${file.name} -> $TargetFile" -ForegroundColor Green`);
+    lines.push(`    Write-Host "[OK] ${displayName} -> $TargetFile" -ForegroundColor Green`);
     lines.push(`} else {`);
     lines.push(`    Write-Host "[AVVISO] File origine non trovato: $Src" -ForegroundColor Yellow`);
     lines.push(`}`);
@@ -548,20 +570,23 @@ export function generateBashScript(
   ];
 
   files.forEach((file, index) => {
-    const srcRelative = normalizeToPosix(file.relativePath);
-    const destRelative = normalizeToPosix(file.calculatedDestination);
-    const destDir = getScriptDestDir(file.calculatedDestination);
+    const srcRelative = shQuote(normalizeToPosix(file.relativePath));
+    const destRelative = shQuote(normalizeToPosix(file.calculatedDestination));
+    const destDir = shQuote(getScriptDestDir(file.calculatedDestination));
+    const srcRoot = shQuote(sourceFolderName);
+    const displayName = shQuote(file.name);
 
-    lines.push(`# [${index + 1}/${files.length}] ${file.name}`);
+    // Su macOS/Linux un nome file puo' contenere a capo: nel commento va appiattito
+    lines.push(`# [${index + 1}/${files.length}] ${file.name.replace(/[\r\n]+/g, ' ')}`);
     lines.push(`mkdir -p "${destDir}"`);
-    lines.push(`if [ -f "${sourceFolderName}/${srcRelative}" ]; then`);
-    lines.push(`  ${verbCmd} "${sourceFolderName}/${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo "[OK] ${file.name} -> ${destRelative}"`);
+    lines.push(`if [ -f "${srcRoot}/${srcRelative}" ]; then`);
+    lines.push(`  ${verbCmd} "${srcRoot}/${srcRelative}" "${destRelative}"`);
+    lines.push(`  echo "[OK] ${displayName} -> ${destRelative}"`);
     lines.push(`elif [ -f "${srcRelative}" ]; then`);
     lines.push(`  ${verbCmd} "${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo "[OK] ${file.name} -> ${destRelative}"`);
+    lines.push(`  echo "[OK] ${displayName} -> ${destRelative}"`);
     lines.push(`else`);
-    lines.push(`  echo "[AVVISO] File origine non trovato: ${sourceFolderName}/${srcRelative}"`);
+    lines.push(`  echo "[AVVISO] File origine non trovato: ${srcRoot}/${srcRelative}"`);
     lines.push(`fi`);
     lines.push(``);
   });
@@ -595,20 +620,22 @@ export function generateBatchScript(
   ];
 
   files.forEach((file, index) => {
-    const srcRelative = toWinPath(file.relativePath);
-    const destRelative = toWinPath(file.calculatedDestination);
-    const destDir = toWinPath(getScriptDestDir(file.calculatedDestination));
+    const srcRelative = batQuote(toWinPath(file.relativePath));
+    const destRelative = batQuote(toWinPath(file.calculatedDestination));
+    const destDir = batQuote(toWinPath(getScriptDestDir(file.calculatedDestination)));
+    const srcRoot = batQuote(sourceFolderName);
+    const displayName = batQuote(file.name);
 
     lines.push(`REM [${index + 1}/${files.length}] ${file.name}`);
     lines.push(`if not exist "${destDir}" mkdir "${destDir}"`);
-    lines.push(`if exist "${sourceFolderName}\\${srcRelative}" (`);
-    lines.push(`  ${verbCmd} "${sourceFolderName}\\${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo [OK] ${file.name}`);
+    lines.push(`if exist "${srcRoot}\\${srcRelative}" (`);
+    lines.push(`  ${verbCmd} "${srcRoot}\\${srcRelative}" "${destRelative}"`);
+    lines.push(`  echo [OK] "${displayName}"`);
     lines.push(`) else if exist "${srcRelative}" (`);
     lines.push(`  ${verbCmd} "${srcRelative}" "${destRelative}"`);
-    lines.push(`  echo [OK] ${file.name}`);
+    lines.push(`  echo [OK] "${displayName}"`);
     lines.push(`) else (`);
-    lines.push(`  echo [AVVISO] Non trovato: "${sourceFolderName}\\${srcRelative}"`);
+    lines.push(`  echo [AVVISO] Non trovato: "${srcRoot}\\${srcRelative}"`);
     lines.push(`)`);
     lines.push(``);
   });
@@ -629,6 +656,7 @@ export async function exportMovedZip(
 ): Promise<Blob> {
   const zip = new JSZip();
   const total = files.length;
+  let added = 0;
 
   for (let i = 0; i < total; i++) {
     const file = files[i];
@@ -636,10 +664,13 @@ export async function exportMovedZip(
       onProgress(Math.round(((i + 1) / total) * 100), file.name);
     }
 
-    let fileData: Blob | ArrayBuffer | string = 'FileMover Pro Placeholder Content';
-    if (file.fileBlob) {
-      fileData = file.fileBlob;
+    // Senza il contenuto reale il file non va inserito: mai creare un archivio
+    // con testo segnaposto al posto dei dati dell'utente.
+    if (!file.fileBlob) {
+      console.warn(`ZIP: contenuto non disponibile per "${file.name}", file saltato`);
+      continue;
     }
+    const fileData = file.fileBlob;
 
     // Path in zip should be relative to destination root
     let zipPath = normalizeToPosix(file.calculatedDestination);
@@ -653,6 +684,11 @@ export async function exportMovedZip(
     }
 
     zip.file(zipPath, fileData);
+    added++;
+  }
+
+  if (added === 0) {
+    throw new Error("Nessun file con contenuto disponibile per l'archivio ZIP.");
   }
 
   return await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });

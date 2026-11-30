@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import { ExecutionProgress, OperationAction } from '../types/fileMover';
 
+// Con migliaia di file il registro non va renderizzato per intero: il report
+// CSV resta comunque completo.
+const MAX_LOG_ROWS = 200;
+
 interface ExecutionModalProps {
   progress: ExecutionProgress;
   operation: OperationAction;
@@ -45,16 +49,16 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
 
   const downloadReportCsv = () => {
     const headers = ['Data/Ora', 'Nome File', 'Origine', 'Destinazione', 'Azione', 'Esito', 'Dettagli'];
-    const rows = progress.logs.map((l) => [
-      `"${l.timestamp}"`,
-      `"${l.fileName.replace(/"/g, '""')}"`,
-      `"${l.sourcePath.replace(/"/g, '""')}"`,
-      `"${l.destPath.replace(/"/g, '""')}"`,
-      `"${l.action}"`,
-      `"${l.status}"`,
-      `"${l.message.replace(/"/g, '""')}"`,
-    ]);
-    const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    // I campi possono contenere virgole, virgolette e ritorni a capo:
+    // vanno racchiusi tra virgolette con quelle interne raddoppiate.
+    const csvCell = (value: string) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const rows = progress.logs.map((l) =>
+      [l.timestamp, l.fileName, l.sourcePath, l.destPath, l.action, l.status, l.message].map(csvCell)
+    );
+    // BOM per far leggere correttamente gli accenti a Excel
+    const csvContent =
+      '\ufeff' +
+      [headers.map(csvCell).join(','), ...rows.map((r) => r.join(','))].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -101,7 +105,9 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
             <div className="flex justify-between text-xs">
               <span className="text-slate-600 dark:text-slate-400 font-mono truncate max-w-[360px]">
                 {progress.isComplete
-                  ? 'Tutti i file elaborati con successo'
+                  ? progress.errorCount > 0
+                    ? `Elaborazione conclusa con ${progress.errorCount} errori`
+                    : 'Tutti i file elaborati con successo'
                   : `In elaborazione: ${progress.currentFileName || 'Preparazione...'}`}
               </span>
               <span className="text-slate-900 dark:text-slate-200 font-mono font-semibold tabular-nums">
@@ -194,7 +200,7 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
             <div className="bg-slate-50 dark:bg-slate-950/60 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800/80">
               <div className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 mb-0.5">
                 <AlertCircle className="w-3.5 h-3.5" />
-                <span className="font-semibold">Conflitti</span>
+                <span className="font-semibold">Saltati</span>
               </div>
               <span className="font-mono text-slate-900 dark:text-slate-200 text-sm font-semibold tabular-nums">
                 {progress.skippedCount}
@@ -216,13 +222,15 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
               <span className="font-medium">Registro Operazioni sul Disco:</span>
-              <span className="font-mono text-[11px]">{progress.logs.length} eventi</span>
+              <span className="font-mono text-[11px]">
+                {Math.min(progress.logs.length, MAX_LOG_ROWS)} di {progress.logs.length} eventi
+              </span>
             </div>
             <div className="bg-slate-900 text-slate-100 rounded-lg p-3 max-h-48 overflow-y-auto font-mono text-[11px] space-y-1.5 border border-slate-800">
               {progress.logs.length === 0 ? (
                 <div className="text-slate-500 py-4 text-center">In attesa dell&apos;avvio...</div>
               ) : (
-                progress.logs.map((log) => (
+                progress.logs.slice(0, MAX_LOG_ROWS).map((log) => (
                   <div key={log.id} className="flex items-start gap-2 leading-tight">
                     <span
                       className={`shrink-0 font-bold ${

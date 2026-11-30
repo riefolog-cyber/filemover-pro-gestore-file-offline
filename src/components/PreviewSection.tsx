@@ -35,6 +35,7 @@ interface PreviewSectionProps {
   onToggleAll: (selected: boolean) => void;
   onExecute: () => void;
   isExecuting: boolean;
+  blockingIssue?: string | null;
 }
 
 function getFileIcon(ext: string) {
@@ -68,6 +69,7 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
   onToggleAll,
   onExecute,
   isExecuting,
+  blockingIssue = null,
 }) => {
   const [tab, setTab] = useState<'selected' | 'excluded' | 'all'>('selected');
   const [searchQuery, setSearchQuery] = useState('');
@@ -111,7 +113,8 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
   }, [matchedFiles]);
 
   const isMove = settings.operation === 'move';
-  const canExecute = !isExecuting && filesToMove.length > 0 && !!destFolderName.trim();
+  const canExecute =
+    !isExecuting && filesToMove.length > 0 && !!destFolderName.trim() && !blockingIssue;
 
   const executeLabel = isExecuting
     ? 'Operazione in corso...'
@@ -131,6 +134,10 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
 
   const handleExecuteClick = () => {
     setActionAlert(null);
+    if (blockingIssue) {
+      setActionAlert(blockingIssue);
+      return;
+    }
     if (files.length === 0) {
       setActionAlert('Seleziona prima una cartella di origine al passaggio 1 per caricare i file da spostare.');
       return;
@@ -185,6 +192,14 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
           >
             OK
           </button>
+        </div>
+      )}
+
+      {/* Blocco dell'operazione (es. destinazione coincidente con l'origine) */}
+      {blockingIssue && (
+        <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/40 rounded-lg p-3 text-xs text-rose-900 dark:text-rose-200 flex items-start gap-2 shadow-sm">
+          <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+          <span>{blockingIssue}</span>
         </div>
       )}
 
@@ -415,7 +430,9 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
                                 </span>
                               ) : file.hasConflict ? (
                                 <span className="text-[10px] bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 px-1.5 py-0.2 rounded shrink-0">
-                                  Rinominato
+                                  {settings.conflictResolution === 'overwrite'
+                                    ? 'Sovrascritto'
+                                    : 'Rinominato'}
                                 </span>
                               ) : null}
                             </div>

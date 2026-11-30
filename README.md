@@ -12,9 +12,9 @@ Applicazione **100% offline** per spostare, copiare e organizzare file tra carte
 
 Fai doppio clic su **`AVVIA_FILEMOVER.bat`**. Lo script fa tutto da solo:
 
-1. Se Node.js **manca** → apre `AVVIA_FILEMOVER.html` nel browser (versione autonoma, vedi §5).
+1. Se **nessun runtime JavaScript** è disponibile (né Node.js né Bun) → apre `AVVIA_FILEMOVER.html` nel browser (versione autonoma, vedi §5).
 2. Se la porta 3000 è già occupata da FileMover Pro → la **riusa** (niente server doppi); se è occupata da altro → passa a 3001, 3002… (rispetta la variabile `PORT` se impostata).
-3. Avvia `server.js` (**zero dipendenze**, niente `npm install`) e aspetta che risponda davvero prima di aprire il browser.
+3. Avvia `server.js` con Node.js — o con **Bun** se Node manca — (**zero dipendenze**, niente `npm install`) e aspetta che risponda davvero prima di aprire il browser.
 4. Se il server non parte → lo scrive nel log (`%TEMP%\filemover-server-<porta>.log`) e apre l'HTML come ripiego.
 
 Per arrestare il server: chiudi la finestra del terminale.
@@ -100,7 +100,7 @@ src/                    Frontend React + TypeScript + Tailwind
   types/fileMover.ts    Tipi condivisi
 ```
 
-API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/execute`.
+API del server: `GET /api/status`, `GET /api/drives`, `POST /api/list-dir`, `POST /api/create-dir`, `POST /api/browse`, `POST /api/scan`, `POST /api/preflight`, `POST /api/execute`.
 
 ---
 
@@ -130,7 +130,7 @@ Log server: `%TEMP%\filemover-server-<porta>.log` (Windows) o `/tmp/filemover-se
 
 ## 7. Sviluppo
 
-Requisiti: Node.js ≥ 18. `bun install` funziona come alternativa a `npm install`.
+Requisiti: Node.js ≥ 18. `bun install` funziona come alternativa a `npm install`; il server locale gira anche con il runtime **Bun** (`bun server.js`) e i launcher lo rilevano automaticamente se Node.js manca.
 
 | Comando | Cosa fa |
 |---|---|

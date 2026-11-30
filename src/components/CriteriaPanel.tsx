@@ -20,6 +20,7 @@ import {
   FilterSizeUnit,
   FilterDateMode,
 } from '../types/fileMover';
+import { bytesFromUnit } from '../utils/fileSystem';
 
 interface CriteriaPanelProps {
   criteria: FilterCriteria;
@@ -50,6 +51,39 @@ export const CriteriaPanel: React.FC<CriteriaPanelProps> = ({
   matchedCount,
   totalCount,
 }) => {
+  // Validazioni mostrate accanto ai campi: evitano filtri silenziosamente inefficaci
+  const extensionEntries = [
+    ...criteria.extensionList,
+    ...criteria.customExtensions.split(/[,;\s]+/),
+  ]
+    .map((e) => e.replace(/^\.+/, '').trim().toLowerCase())
+    .filter(Boolean);
+
+  const regexError = (() => {
+    if (criteria.nameMode !== 'regex' || !criteria.namePattern.trim()) return null;
+    try {
+      new RegExp(criteria.namePattern);
+      return null;
+    } catch {
+      return 'Espressione regolare non valida: nessun file corrisponde finché non la correggi.';
+    }
+  })();
+
+  const sizeRangeInverted =
+    criteria.sizeMode === 'between' &&
+    bytesFromUnit(criteria.minSizeValue, criteria.minSizeUnit) >
+      bytesFromUnit(criteria.maxSizeValue, criteria.maxSizeUnit);
+
+  const dateMissing =
+    (criteria.dateMode === 'after' && !criteria.dateFrom) ||
+    (criteria.dateMode === 'before' && !criteria.dateTo);
+
+  const dateInverted =
+    criteria.dateMode === 'between' &&
+    !!criteria.dateFrom &&
+    !!criteria.dateTo &&
+    criteria.dateFrom > criteria.dateTo;
+
   const togglePopularExtension = (ext: string) => {
     const list = [...criteria.extensionList];
     const index = list.indexOf(ext);
@@ -185,6 +219,12 @@ export const CriteriaPanel: React.FC<CriteriaPanelProps> = ({
                     className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
                   />
                 </div>
+
+                {criteria.extensionMode === 'include' && extensionEntries.length === 0 && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                    Nessuna estensione indicata: verranno considerati tutti i file.
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -256,6 +296,10 @@ export const CriteriaPanel: React.FC<CriteriaPanelProps> = ({
                   />
                   <span>Distingui maiuscole / minuscole (Case sensitive)</span>
                 </label>
+
+                {regexError && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400">{regexError}</p>
+                )}
               </div>
             )}
           </div>
@@ -351,6 +395,12 @@ export const CriteriaPanel: React.FC<CriteriaPanelProps> = ({
                     </div>
                   </div>
                 )}
+
+                {sizeRangeInverted && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                    Intervallo invertito: minimo e massimo verranno scambiati.
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -441,6 +491,17 @@ export const CriteriaPanel: React.FC<CriteriaPanelProps> = ({
                   className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 font-mono"
                 />
               </div>
+            )}
+
+            {dateMissing && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                Indica una data: senza data il filtro sul periodo non viene applicato.
+              </p>
+            )}
+            {dateInverted && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                Intervallo invertito: le due date verranno scambiate.
+              </p>
             )}
           </div>
 

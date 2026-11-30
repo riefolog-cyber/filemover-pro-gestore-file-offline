@@ -30,9 +30,60 @@ const BROWSE_DIALOG_OPTS = {
   killSignal: 'SIGKILL' as const,
 };
 
+// Le API spostano ed eliminano file reali: rispondono solo all'app stessa.
+// Senza questo controllo qualsiasi sito web aperto nel browser potrebbe
+// inviare POST a http://127.0.0.1:<porta>/api/execute (CSRF).
+function isSameOriginRequest(req: { headers: { origin?: string; host?: string } }): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true; // navigazione diretta, curl, health-check del .bat
+  try {
+    return new URL(origin).host === (req.headers.host || '');
+  } catch {
+    return false;
+  }
+}
+
+// copyFile puo' "riuscire" anche con una copia incompleta (disco pieno,
+// antivirus): prima di eliminare l'originale la verifichiamo.
+async function copyVerified(srcPath: string, targetPath: string): Promise<void> {
+  const srcSize = (await fs.promises.stat(srcPath)).size;
+  await fs.promises.copyFile(srcPath, targetPath);
+  const destSize = (await fs.promises.stat(targetPath)).size;
+  if (destSize !== srcSize) {
+    await fs.promises.rm(targetPath, { force: true }).catch(() => {});
+    throw new Error(
+      `Copia incompleta (${destSize} di ${srcSize} byte): file originale conservato`
+    );
+  }
+}
+
+// Risolve un percorso relativo ricevuto dal client dentro la cartella di
+// destinazione: blocca "..", percorsi assoluti e lettere di unità Windows.
+function resolveInsideBase(baseDir: string, relativePath: unknown): string {
+  const raw = String(relativePath || '').replace(/\\/g, '/');
+  const segments = raw.split('/').filter((s) => s !== '' && s !== '.');
+  if (segments.some((s) => s === '..' || /^[a-zA-Z]:/.test(s))) {
+    throw new Error('Percorso di destinazione non valido: uscita dalla cartella non consentita');
+  }
+  const target = path.resolve(baseDir, ...segments);
+  const relative = path.relative(baseDir, target);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('Percorso di destinazione non valido: uscita dalla cartella non consentita');
+  }
+  return target;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '50mb' }));
+
+  // Le API accettano solo richieste della stessa origine (vedi isSameOriginRequest)
+  app.use('/api', (req, res, next) => {
+    if (!isSameOriginRequest(req)) {
+      return res.status(403).json({ error: 'Richiesta bloccata: origine non autorizzata' });
+    }
+    next();
+  });
 
   // API 1: Check server health, status, and quick shortcuts
   app.get('/api/status', (_req, res) => {
@@ -348,6 +399,36 @@ try {
     }
   });
 
+  // API 3b: quali destinazioni pianificate esistono già sul disco
+  app.post('/api/preflight', async (req, res) => {
+    try {
+      const { destFolder, paths } = req.body as { destFolder?: string; paths?: string[] };
+      if (!destFolder || typeof destFolder !== 'string') {
+        return res.status(400).json({ error: 'Cartella di destinazione mancante' });
+      }
+
+      const resolvedDest = path.resolve(destFolder);
+      const list = Array.isArray(paths) ? paths.slice(0, 20000) : [];
+      const conflicts: string[] = [];
+
+      for (const entry of list) {
+        const rel = String(entry || '');
+        let target: string;
+        try {
+          target = resolveInsideBase(resolvedDest, rel);
+        } catch {
+          continue;
+        }
+        if (fs.existsSync(target)) conflicts.push(rel);
+      }
+
+      res.json({ destFolder: resolvedDest, conflicts });
+    } catch (err) {
+      console.error('preflight error:', err);
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   // API 4: Real physical move/copy operation directly on disk
   app.post('/api/execute', async (req, res) => {
     try {
@@ -384,7 +465,6 @@ try {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         const srcPath = item.sourceFullPath;
-        const rawDestRel = item.destRelativePath.replace(/\\/g, '/');
 
         if (!srcPath || !fs.existsSync(srcPath)) {
           errorCount++;
@@ -398,8 +478,8 @@ try {
         }
 
         try {
-          // Resolve target destination
-          let targetPath = path.join(resolvedDest, ...rawDestRel.split('/'));
+          // Il percorso relativo resta obbligatoriamente dentro la cartella di destinazione
+          let targetPath = resolveInsideBase(resolvedDest, item.destRelativePath);
           const targetDir = path.dirname(targetPath);
 
           // Create target subdirectories if necessary
@@ -437,14 +517,13 @@ try {
               // Attempt atomic rename first
               await fs.promises.rename(srcPath, targetPath);
             } catch {
-              // EXDEV error occurs when moving across different drive letters (e.g. C: to D:)
-              // Fallback to copy + unlink
-              await fs.promises.copyFile(srcPath, targetPath);
+              // EXDEV: dischi diversi. Copia verificata, poi rimozione dell'originale
+              await copyVerified(srcPath, targetPath);
               await fs.promises.unlink(srcPath);
             }
           } else {
-            // Copy
-            await fs.promises.copyFile(srcPath, targetPath);
+            // Copy verificata
+            await copyVerified(srcPath, targetPath);
           }
 
           successCount++;

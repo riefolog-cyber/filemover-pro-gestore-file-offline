@@ -21,12 +21,14 @@ if not exist "%~dp0server.js" (
     exit /b 1
 )
 
-rem 1. Node.js presente? Altrimenti ripiego sulla versione browser autonoma
-where node >nul 2>nul
-if %errorlevel% neq 0 goto :no_node
-
-for /f "tokens=*" %%v in ('node -v 2^>nul') do set "NODE_VER=%%v"
-echo [OK] Node.js rilevato: !NODE_VER!
+rem 1. Runtime JS: Node.js, altrimenti Bun. Senza nessuno: versione browser autonoma.
+set "RUNTIME="
+where node >nul 2>nul && set "RUNTIME=node"
+if not defined RUNTIME (
+    where bun >nul 2>nul && set "RUNTIME=bun"
+)
+if not defined RUNTIME goto :no_node
+echo [OK] Runtime JavaScript: %RUNTIME%
 echo.
 
 rem 2. Porta: rispetta PORT se impostata, altrimenti 3000.
@@ -66,7 +68,7 @@ echo.
 rem 3. Avvio server in background con log su file (niente piu' errori nascosti).
 rem    Log per-porta in TEMP: evita conflitti se un vecchio server e' ancora attivo.
 set "SERVER_LOG=%TEMP%\filemover-server-%PORT%.log"
-start "FileMover Pro - Server" /b node server.js > "%SERVER_LOG%" 2>&1
+start "FileMover Pro - Server" /b %RUNTIME% server.js > "%SERVER_LOG%" 2>&1
 
 rem 4. Attendo che /api/status risponda davvero (max ~20 secondi), non un timeout fisso.
 rem    Uso 127.0.0.1 e non "localhost": su alcuni PC localhost risolve in ::1 (IPv6)
@@ -113,8 +115,8 @@ pause
 exit /b 0
 
 :no_node
-echo [INFO] Node.js non rilevato. Avvio in modalita browser diretta...
-echo         (Installa Node.js da https://nodejs.org per gli spostamenti reali su disco)
+echo [INFO] Nessun runtime JavaScript (node/bun) rilevato. Avvio in modalita browser diretta...
+echo         (Installa Node.js da https://nodejs.org oppure Bun da https://bun.sh per gli spostamenti reali su disco)
 if exist "%~dp0AVVIA_FILEMOVER.html" (
     start "" "%~dp0AVVIA_FILEMOVER.html"
     echo Aperto AVVIA_FILEMOVER.html nel tuo browser.

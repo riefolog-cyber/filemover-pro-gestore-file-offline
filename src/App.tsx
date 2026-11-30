@@ -82,6 +82,13 @@ const folderNameFromPath = (fullPath: string) => {
   return parts[parts.length - 1] || fullPath;
 };
 
+// Normalizza un percorso per confronti (separatori, slash finale, maiuscole Windows)
+const normalizePath = (p?: string) =>
+  (p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+const SAME_FOLDER_MESSAGE =
+  'La cartella di destinazione coincide con quella di origine: i file verrebbero solo rinominati sul posto. Scegli una cartella diversa.';
+
 export default function App() {
   const [source, setSource] = useState<FolderSource | null>(null);
   const [destination, setDestination] = useState<FolderDestination>({
@@ -92,6 +99,10 @@ export default function App() {
   const [criteria, setCriteria] = useState<FilterCriteria>(DEFAULT_CRITERIA);
   const [settings, setSettings] = useState<DestinationSettings>(DEFAULT_SETTINGS);
   const [nativeErrorNotice, setNativeErrorNotice] = useState<string | null>(null);
+  // Motivo per cui l'esecuzione è bloccata (es. destinazione = origine)
+  const [executionBlockedReason, setExecutionBlockedReason] = useState<string | null>(null);
+  // Destinazioni che esistono già sul disco (percorso relativo, minuscolo)
+  const [diskConflicts, setDiskConflicts] = useState<Set<string>>(new Set());
 
   // Server direct disk status
   const [serverStatus, setServerStatus] = useState<ServerStatus>({ connected: false });
@@ -176,6 +187,24 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...updated }));
   }, []);
 
+  // Destinazione coincidente con l'origine (percorsi su disco noti)
+  const destinationEqualsSource = useMemo(
+    () => {
+      const src = normalizePath(source?.fullPath);
+      const dst = normalizePath(destination.fullPath);
+      return !!src && !!dst && src === dst;
+    },
+    [source?.fullPath, destination.fullPath]
+  );
+
+  // Sblocca l'esecuzione appena la destinazione viene cambiata
+  useEffect(() => {
+    setExecutionBlockedReason(null);
+  }, [destination.handle, destination.fullPath, destination.name]);
+
+  const blockingIssue =
+    executionBlockedReason ?? (destinationEqualsSource ? SAME_FOLDER_MESSAGE : null);
+
   // Scan folder on disk via local server
   const loadFolderFromDisk = async (folderPath: string) => {
     try {
@@ -193,7 +222,11 @@ export default function App() {
           totalFiles: data.totalFiles,
           totalSize: data.totalSize,
         });
-        setRawFiles(data.files);
+        setRawFiles(
+          // I file letti dal server non hanno ancora lo stato di selezione:
+          // partono selezionati, come nelle altre modalità di scansione.
+          (data.files as FileItem[]).map((f) => ({ ...f, selectedForAction: true }))
+        );
         setDestination((prev) => ({
           ...prev,
           name: prev.name.trim() ? prev.name : defaultDestFolderName(data.folderName),
@@ -216,7 +249,7 @@ export default function App() {
       await (kind === 'source' ? handleSelectSourceNative() : handleSelectDestNative());
       return;
     }
-    if (serverStatus.connected && serverStatus.platform === 'win32') {
+    if (serverStatus.connected) {
       setBrowsing(true);
       try {
         const res = await fetch('/api/browse', { method: 'POST' });
@@ -234,7 +267,7 @@ export default function App() {
           }
         }
       } catch {
-        setNativeErrorNotice("Errore durante l'apertura di Esplora Risorse Windows.");
+        setNativeErrorNotice("Errore durante l'apertura della finestra di selezione cartella.");
       } finally {
         setBrowsing(false);
       }
@@ -345,6 +378,10 @@ export default function App() {
         existingPaths
       );
 
+      // 3. Conflitto con un file già presente nella destinazione
+      const relDest = stripDestPrefix(destResult.destinationPath, destination.name).toLowerCase();
+      const onDiskConflict = diskConflicts.has(relDest);
+
       return {
         ...file,
         matchesFilter: filterResult.matches,
@@ -352,11 +389,64 @@ export default function App() {
         unmatchedRules: filterResult.unmatched,
         calculatedDestination: destResult.destinationPath,
         calculatedFilename: destResult.fileName,
-        hasConflict: destResult.hasConflict,
-        willSkip: destResult.willSkip,
+        hasConflict: destResult.hasConflict || onDiskConflict,
+        willSkip:
+          destResult.willSkip || (onDiskConflict && settings.conflictResolution === 'skip'),
       };
     });
-  }, [rawFiles, criteria, destination.name, settings]);
+  }, [rawFiles, criteria, destination.name, settings, diskConflicts]);
+
+  // Percorsi relativi delle destinazioni pianificate, per il controllo sul disco
+  const plannedDests = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          processedFiles
+            .filter((f) => f.matchesFilter)
+            .map((f) => stripDestPrefix(f.calculatedDestination, destination.name))
+        )
+      ),
+    [processedFiles, destination.name]
+  );
+  const plannedDestsKey = plannedDests.join('\n');
+
+  // Conflitti reali sul disco (solo con server locale): l'anteprima non deve
+  // dichiarare "libera" una destinazione dove il nome esiste già.
+  useEffect(() => {
+    const destFolder = destination.fullPath;
+    if (
+      !serverStatus.connected ||
+      destination.type !== 'server' ||
+      !destFolder ||
+      plannedDests.length === 0
+    ) {
+      setDiskConflicts(new Set<string>());
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/preflight', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ destFolder, paths: plannedDests }),
+        });
+        const data = await res.json();
+        if (!cancelled && res.ok && Array.isArray(data.conflicts)) {
+          setDiskConflicts(new Set(data.conflicts.map((p: string) => p.toLowerCase())));
+        }
+      } catch {
+        // Controllo best-effort: senza risposta resta la stima del client
+      }
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // plannedDestsKey riassume il contenuto della lista
+  }, [serverStatus.connected, destination.type, destination.fullPath, plannedDestsKey]);
 
   // Toggle single file selection
   const handleToggleFile = useCallback((fileId: string) => {
@@ -410,6 +500,17 @@ export default function App() {
     const destName = destination.fullPath || destination.name;
     if (filesToMove.length === 0 || !destName.trim()) return;
 
+    // Con gli handle nativi il confronto tra percorsi non è possibile:
+    // isSameEntry dice se origine e destinazione sono la stessa cartella.
+    if (source?.handle && destination.handle) {
+      const sameFolder = await source.handle.isSameEntry(destination.handle).catch(() => false);
+      if (sameFolder) {
+        setExecutionBlockedReason(SAME_FOLDER_MESSAGE);
+        return;
+      }
+    }
+    setExecutionBlockedReason(null);
+
     cancelRequestRef.current = false;
     setIsExecuting(true);
     setShowExecutionModal(true);
@@ -433,7 +534,8 @@ export default function App() {
       source?.type === 'server' &&
       destination.type === 'server' &&
       (destination.fullPath || destination.name)
-    ) {
+          ) {
+      let processedByServer = 0;
       try {
         const destFolder = destination.fullPath || destination.name;
         const logs: ExecutionLogEntry[] = [];
@@ -520,6 +622,7 @@ export default function App() {
             isComplete: i + 1 === filesToMove.length || cancelRequestRef.current,
             logs,
           });
+          processedByServer = i + 1;
         }
 
         const cancelled = cancelRequestRef.current;
@@ -538,6 +641,21 @@ export default function App() {
         return;
       } catch (err) {
         console.error('Server execute failed, trying browser handles:', err);
+        // Se il server aveva già elaborato dei file, ripartire con il percorso
+        // browser duplicherebbe le operazioni: chiudiamo con quanto fatto.
+        if (processedByServer > 0) {
+          setExecutionProgress((prev) => ({
+            ...prev,
+            isExecuting: false,
+            isComplete: true,
+            currentFileName: 'Operazione interrotta: server locale non raggiungibile',
+          }));
+          if (settings.operation === 'move' && source?.fullPath) {
+            await loadFolderFromDisk(source.fullPath);
+          }
+          setIsExecuting(false);
+          return;
+        }
       }
     }
 
@@ -748,6 +866,7 @@ export default function App() {
           onToggleAll={handleToggleAll}
           onExecute={handleExecuteOperation}
           isExecuting={isExecuting}
+          blockingIssue={blockingIssue}
         />
       </main>
 

@@ -52,27 +52,70 @@ function parseJsonBody(req) {
 function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Cache-Control': 'no-store',
   });
   res.end(JSON.stringify(data));
 }
 
+// Le API spostano ed eliminano file reali: rispondono solo all'app stessa.
+// Senza questo controllo qualsiasi sito web aperto nel browser potrebbe
+// inviare POST a http://127.0.0.1:<porta>/api/execute (CSRF).
+function isSameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // navigazione diretta, curl, health-check del .bat
+  try {
+    return new URL(origin).host === (req.headers.host || '');
+  } catch {
+    return false;
+  }
+}
+
+// copyFile puo' "riuscire" anche con una copia incompleta (disco pieno,
+// antivirus): prima di eliminare l'originale la verifichiamo.
+async function copyVerified(srcPath, targetPath) {
+  const srcSize = (await fs.promises.stat(srcPath)).size;
+  await fs.promises.copyFile(srcPath, targetPath);
+  const destSize = (await fs.promises.stat(targetPath)).size;
+  if (destSize !== srcSize) {
+    await fs.promises.rm(targetPath, { force: true }).catch(() => {});
+    throw new Error(
+      `Copia incompleta (${destSize} di ${srcSize} byte): file originale conservato`
+    );
+  }
+}
+
+// Risolve un percorso relativo ricevuto dal client dentro la cartella di
+// destinazione: blocca "..", percorsi assoluti e lettere di unità Windows.
+function resolveInsideBase(baseDir, relativePath) {
+  const raw = String(relativePath || '').replace(/\\/g, '/');
+  const segments = raw.split('/').filter((s) => s !== '' && s !== '.');
+  if (segments.some((s) => s === '..' || /^[a-zA-Z]:/.test(s))) {
+    throw new Error('Percorso di destinazione non valido: uscita dalla cartella non consentita');
+  }
+  const target = path.resolve(baseDir, ...segments);
+  const relative = path.relative(baseDir, target);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('Percorso di destinazione non valido: uscita dalla cartella non consentita');
+  }
+  return target;
+}
+
 const server = http.createServer(async (req, res) => {
-  // CORS Preflight
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = url.pathname;
+
+  // Preflight: nessuna intestazione CORS permissiva, l'app è servita dalla stessa origine
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    });
+    res.writeHead(204);
     res.end();
     return;
   }
 
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = url.pathname;
+  // Le API accettano solo richieste della stessa origine (vedi isSameOriginRequest)
+  if (pathname.startsWith('/api/') && !isSameOriginRequest(req)) {
+    sendJson(res, 403, { error: 'Richiesta bloccata: origine non autorizzata' });
+    return;
+  }
 
   // API 1: /api/status
   if (pathname === '/api/status' && req.method === 'GET') {
@@ -362,6 +405,39 @@ try {
     }
   }
 
+  // API 3b: /api/preflight - quali destinazioni pianificate esistono già sul disco
+  if (pathname === '/api/preflight' && req.method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const { destFolder, paths } = body || {};
+      if (!destFolder || typeof destFolder !== 'string') {
+        sendJson(res, 400, { error: 'Cartella di destinazione mancante' });
+        return;
+      }
+
+      const resolvedDest = path.resolve(destFolder);
+      const list = Array.isArray(paths) ? paths.slice(0, 20000) : [];
+      const conflicts = [];
+
+      for (const entry of list) {
+        const rel = String(entry || '');
+        let target;
+        try {
+          target = resolveInsideBase(resolvedDest, rel);
+        } catch {
+          continue;
+        }
+        if (fs.existsSync(target)) conflicts.push(rel);
+      }
+
+      sendJson(res, 200, { destFolder: resolvedDest, conflicts });
+      return;
+    } catch (err) {
+      sendJson(res, 500, { error: err.message });
+      return;
+    }
+  }
+
   // API 4: /api/execute
   if (pathname === '/api/execute' && req.method === 'POST') {
     try {
@@ -391,7 +467,6 @@ try {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         const srcPath = item.sourceFullPath;
-        const rawDestRel = (item.destRelativePath || '').replace(/\\/g, '/');
 
         if (!srcPath || !fs.existsSync(srcPath)) {
           errorCount++;
@@ -405,7 +480,8 @@ try {
         }
 
         try {
-          let targetPath = path.join(resolvedDest, ...rawDestRel.split('/'));
+          // Il percorso relativo resta obbligatoriamente dentro la cartella di destinazione
+          let targetPath = resolveInsideBase(resolvedDest, item.destRelativePath);
           const targetDir = path.dirname(targetPath);
 
           if (!fs.existsSync(targetDir)) {
@@ -438,12 +514,12 @@ try {
             try {
               await fs.promises.rename(srcPath, targetPath);
             } catch {
-              // Fallback across different disks / drives
-              await fs.promises.copyFile(srcPath, targetPath);
+              // Dischi diversi: copia verificata e solo dopo la rimozione dell'originale
+              await copyVerified(srcPath, targetPath);
               await fs.promises.unlink(srcPath);
             }
           } else {
-            await fs.promises.copyFile(srcPath, targetPath);
+            await copyVerified(srcPath, targetPath);
           }
 
           successCount++;
@@ -480,11 +556,14 @@ try {
     }
   }
 
-  // Static File Serving
-  let filePath = path.join(__dirname, 'dist', pathname === '/' ? 'index.html' : pathname);
-  if (!fs.existsSync(filePath)) {
-    filePath = path.join(__dirname, 'AVVIA_FILEMOVER.html');
-  }
+  // Static File Serving (limitato a dist/, altrimenti al build single-file)
+  const distRoot = path.join(__dirname, 'dist');
+  const requestedRel = pathname === '/' ? 'index.html' : pathname.replace(/^[/\\]+/, '');
+  const candidate = path.join(distRoot, ...requestedRel.split(/[/\\]/).filter(Boolean));
+  const insideDist = candidate === distRoot || candidate.startsWith(distRoot + path.sep);
+  let filePath = insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+    ? candidate
+    : path.join(__dirname, 'AVVIA_FILEMOVER.html');
 
   if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
     const ext = path.extname(filePath).toLowerCase();

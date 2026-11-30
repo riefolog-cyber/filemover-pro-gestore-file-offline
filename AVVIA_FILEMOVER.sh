@@ -23,14 +23,21 @@ if [ ! -f "server.js" ]; then
   exit 1
 fi
 
-if ! have node; then
-  echo "[INFO] Node.js non rilevato: apro AVVIA_FILEMOVER.html nel browser."
-  echo "       (Installa Node.js da https://nodejs.org per gli spostamenti reali su disco)"
+# Runtime JS: Node.js, altrimenti Bun (il server e' zero-dipendenze e gira su entrambi).
+RUNTIME=""
+if have node; then
+  RUNTIME="node"
+elif have bun; then
+  RUNTIME="bun"
+fi
+
+if [ -z "$RUNTIME" ]; then
+  echo "[INFO] Nessun runtime JavaScript (node/bun) rilevato: apro AVVIA_FILEMOVER.html nel browser."
+  echo "       (Installa Node.js da https://nodejs.org oppure Bun da https://bun.sh per gli spostamenti reali su disco)"
   open_url "AVVIA_FILEMOVER.html"
   exit 0
 fi
-
-echo "[OK] Node.js rilevato: $(node -v)"
+echo "[OK] Runtime JavaScript: $RUNTIME"
 echo
 
 # Porta: rispetta PORT se impostata, altrimenti 3000.
@@ -53,7 +60,7 @@ done
 echo "[OK] Uso la porta $PORT."
 echo "Avvio del motore FileMover Pro con accesso disco diretto..."
 SERVER_LOG="/tmp/filemover-server-$PORT.log"
-PORT="$PORT" nohup node server.js > "$SERVER_LOG" 2>&1 &
+PORT="$PORT" nohup "$RUNTIME" server.js > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 echo "Server PID: $SERVER_PID (log: $SERVER_LOG)"
 
