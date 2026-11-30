@@ -117,6 +117,11 @@ const historyStore = createHistoryStore({
 function resolveInsideBase(baseDir: string, relativePath: unknown): string {
   const raw = String(relativePath || '').replace(/\\/g, '/');
   const segments = raw.split('/').filter((s) => s !== '' && s !== '.');
+  if (segments.length === 0) {
+    // Senza nome file la destinazione sarebbe la cartella stessa: la modalità
+    // "rinomina" sposterebbe i file FUORI dalla destinazione scelta.
+    throw new Error('Percorso di destinazione non valido: manca il nome del file');
+  }
   if (segments.some((s) => s === '..' || /^[a-zA-Z]:/.test(s))) {
     throw new Error('Percorso di destinazione non valido: uscita dalla cartella non consentita');
   }
@@ -127,6 +132,11 @@ function resolveInsideBase(baseDir: string, relativePath: unknown): string {
   }
   return target;
 }
+
+// Valori non riconosciuti non devono ricadere su un ramo implicito: con una
+// modalità sconosciuta il file esistente verrebbe sovrascritto senza backup.
+const VALID_OPERATIONS = new Set(['move', 'copy']);
+const VALID_CONFLICT_RESOLUTIONS = new Set(['rename', 'overwrite', 'skip']);
 
 async function startServer() {
   const app = express();
@@ -584,6 +594,16 @@ try {
         return res.status(400).json({ error: 'Elenco file non valido' });
       }
 
+      if (!VALID_OPERATIONS.has(operation)) {
+        return res.status(400).json({ error: 'Operazione non valida: usa "move" oppure "copy"' });
+      }
+
+      if (!VALID_CONFLICT_RESOLUTIONS.has(conflictResolution)) {
+        return res.status(400).json({
+          error: 'Gestione conflitti non valida: usa "rename", "overwrite" oppure "skip"',
+        });
+      }
+
       const executionId =
         typeof req.body.executionId === 'string' && req.body.executionId
           ? req.body.executionId
@@ -613,13 +633,48 @@ try {
         }
         const srcPath = item.sourceFullPath;
 
-        if (!srcPath || !fs.existsSync(srcPath)) {
+        // Il percorso assoluto è obbligatorio: un percorso relativo verrebbe
+        // risolto rispetto alla cartella del server, non a quella dell'utente.
+        if (!srcPath || typeof srcPath !== 'string' || !path.isAbsolute(srcPath)) {
+          errorCount++;
+          results.push({
+            index: i,
+            sourcePath: srcPath,
+            status: 'error',
+            message: `Percorso di origine non valido: ${srcPath}`,
+          });
+          continue;
+        }
+
+        if (!fs.existsSync(srcPath)) {
           errorCount++;
           results.push({
             index: i,
             sourcePath: srcPath,
             status: 'error',
             message: `File di origine non trovato: ${srcPath}`,
+          });
+          continue;
+        }
+
+        try {
+          if (!(await fs.promises.stat(srcPath)).isFile()) {
+            errorCount++;
+            results.push({
+              index: i,
+              sourcePath: srcPath,
+              status: 'error',
+              message: `L'origine non è un file: ${srcPath}`,
+            });
+            continue;
+          }
+        } catch (statErr) {
+          errorCount++;
+          results.push({
+            index: i,
+            sourcePath: srcPath,
+            status: 'error',
+            message: `Impossibile leggere il file di origine: ${(statErr as Error).message}`,
           });
           continue;
         }
@@ -661,6 +716,13 @@ try {
                 counter++;
               }
             } else if (conflictResolution === 'overwrite') {
+              // Con "sovrascrivi" una cartella omonima non va rimpiazzata da un
+              // file: si perderebbe la struttura sotto di essa.
+              if ((await fs.promises.stat(targetPath)).isDirectory()) {
+                throw new Error(
+                  'Esiste già una cartella con questo nome: scegli "Rinomina" per conservarla'
+                );
+              }
               // Senza un backup riuscito l'overwrite viene annullato.
               backupPath = createBackupPath(
                 resolvedDest,
@@ -819,6 +881,19 @@ try {
     console.log(`[FileMover Pro] Server attivo su http://${HOST}:${PORT}`);
   });
 }
+
+// Spegnimento pulito: il registro ha scritture differite, vanno completate.
+const shutdown = (signal: string) => {
+  try {
+    historyStore.flush();
+  } finally {
+    console.log(`[FileMover Pro] Server arrestato (${signal})`);
+    process.exit(0);
+  }
+};
+process.on('exit', () => historyStore.flush());
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 startServer().catch((err) => {
   console.error('[FileMover Pro] Errore di avvio server:', err);

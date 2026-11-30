@@ -744,6 +744,7 @@ export default function App() {
     // PATHWAY 1: Local Server Connected AND both are server paths
     if (executionPlan.mode === 'server') {
       let processedByServer = 0;
+      let serverUnreachable = false;
       try {
         const destFolder = destination.fullPath || destination.name;
         const logs: ExecutionLogEntry[] = [];
@@ -777,7 +778,10 @@ export default function App() {
               }),
             });
           } catch (netErr) {
-            // Server unreachable → let the outer catch fall back to browser handles
+            // Server unreachable: nessun percorso browser alternativo, il catch
+            // esterno chiude l'operazione. Lo stato del server va aggiornato,
+            // altrimenti l'app continua a crederlo connesso.
+            serverUnreachable = true;
             throw netErr;
           }
 
@@ -854,6 +858,9 @@ export default function App() {
         // Con la destinazione su disco non esiste un percorso browser
         // alternativo: riprovare con gli handle farebbe fallire ogni file.
         console.error('Server execute failed:', err);
+        if (serverUnreachable) {
+          setServerStatus((prev) => ({ ...prev, connected: false }));
+        }
         setExecutionProgress((prev) => ({
           ...prev,
           isExecuting: false,

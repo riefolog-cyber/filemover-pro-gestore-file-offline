@@ -17,6 +17,12 @@ import path from 'node:path';
 import { restoreFromBackup } from './fileSafety.js';
 
 const VERSION = 1;
+// Il client esegue una richiesta per file: senza batching il registro (che
+// ricresce a ogni esecuzione) verrebbe riscritto migliaia di volte, con un
+// costo quadratico. La scrittura sincrona resta garantita al primo file di
+// un'esecuzione, all'annullamento e allo spegnimento del server.
+const PERSIST_DEBOUNCE_MS = 200;
+const BACKUP_DIR_NAME = '.filemover-backup';
 
 function isValidEntry(entry) {
   return (
@@ -42,8 +48,29 @@ function freeRestorePath(sourcePath) {
   return candidate;
 }
 
+/**
+ * Dopo un ripristino le cartelle di backup restano vuote: le si rimuove, ma
+ * solo dentro .filemover-backup (mai un percorso arbitrario) e solo se vuote.
+ */
+function removeEmptyBackupDirs(backupPath) {
+  if (typeof backupPath !== 'string' || !backupPath) return;
+  const hasBackupSegment = (dir) => dir.split(path.sep).includes(BACKUP_DIR_NAME);
+  let dir = path.dirname(backupPath);
+  if (!hasBackupSegment(backupPath)) return;
+  while (hasBackupSegment(dir) && path.basename(dir) !== BACKUP_DIR_NAME) {
+    try {
+      if (fs.readdirSync(dir).length > 0) return;
+      fs.rmdirSync(dir);
+    } catch {
+      return;
+    }
+    dir = path.dirname(dir);
+  }
+}
+
 export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified }) {
   let executions = load();
+  let pendingPersist = null;
 
   function load() {
     try {
@@ -61,6 +88,10 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
   }
 
   function persist() {
+    if (pendingPersist) {
+      clearTimeout(pendingPersist);
+      pendingPersist = null;
+    }
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       const tmpPath = `${filePath}.tmp-${process.pid}`;
@@ -75,12 +106,28 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
     }
   }
 
+  /** Scrittura differita: più file della stessa esecuzione = una sola scrittura. */
+  function schedulePersist() {
+    if (pendingPersist) return;
+    pendingPersist = setTimeout(() => {
+      pendingPersist = null;
+      persist();
+    }, PERSIST_DEBOUNCE_MS);
+    if (typeof pendingPersist.unref === 'function') pendingPersist.unref();
+  }
+
+  /** Forza la scrittura su disco (spegnimento del server, test, annullamento). */
+  function flush() {
+    persist();
+  }
+
   /** Aggiunge i file riusciti di una richiesta alla voce dell'esecuzione. */
   function record({ executionId, operation, destFolder, items }) {
     if (typeof executionId !== 'string' || !executionId || !Array.isArray(items) || items.length === 0) {
       return;
     }
-    let entry = executions.find((e) => e.id === executionId);
+    const existingEntry = executions.find((e) => e.id === executionId);
+    let entry = existingEntry;
     if (!entry) {
       entry = {
         id: executionId,
@@ -111,7 +158,10 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
     }
 
     while (executions.length > maxExecutions) executions.pop();
-    persist();
+    // La prima richiesta di un'esecuzione viene salvata subito: il registro
+    // esiste anche se il server viene chiuso durante l'operazione.
+    if (existingEntry) schedulePersist();
+    else persist();
   }
 
   /** Elenco compatto (senza percorsi dei singoli file), più recente per primo. */
@@ -271,6 +321,11 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
       }
     }
 
+    // Le cartelle di backup svuotate dal ripristino non devono restare per sempre.
+    for (const item of entry.items) {
+      if (item && item.backupPath) removeEmptyBackupDirs(item.backupPath);
+    }
+
     // Se qualcosa non è stato ripristinato la voce resta annullabile per riprovare.
     if (errorCount === 0) {
       entry.undone = true;
@@ -288,5 +343,5 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
     };
   }
 
-  return { record, list, undoLatest };
+  return { record, list, undoLatest, flush };
 }

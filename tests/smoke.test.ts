@@ -429,6 +429,62 @@ async function serverTests() {
       assert.equal(nullItem.errorCount, 1);
     });
 
+    await test('modalità non riconosciute vengono rifiutate senza toccare i file', async () => {
+      const intatto = path.join(dst, 'intatto.txt');
+      fs.writeFileSync(intatto, 'intatto');
+      const item = { sourceFullPath: path.join(src, 'root.txt'), destRelativePath: 'intatto.txt' };
+
+      const badConflict = await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'sovrascrivi', destFolder: dst, items: [item],
+      });
+      assert.equal(badConflict.status, 400);
+      assert.equal(fs.readFileSync(intatto, 'utf8'), 'intatto');
+
+      const badOperation = await post(`${base}/api/execute`, {
+        operation: 'sposta', conflictResolution: 'overwrite', destFolder: dst, items: [item],
+      });
+      assert.equal(badOperation.status, 400);
+      assert.equal(fs.readFileSync(intatto, 'utf8'), 'intatto');
+    });
+
+    await test('percorsi non validi non modificano la destinazione', async () => {
+      const before = fs.readdirSync(dst).sort();
+
+      const emptyRel = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'overwrite', destFolder: dst,
+        items: [{ sourceFullPath: path.join(src, 'root.txt'), destRelativePath: '' }],
+      })).json();
+      assert.equal(emptyRel.errorCount, 1);
+      assert.deepEqual(fs.readdirSync(dst).sort(), before);
+
+      const relativeSrc = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: 'root.txt', destRelativePath: 'relativo.txt' }],
+      })).json();
+      assert.equal(relativeSrc.errorCount, 1);
+      assert.equal(fs.existsSync(path.join(dst, 'relativo.txt')), false);
+
+      const dirSource = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'rename', destFolder: dst,
+        items: [{ sourceFullPath: src, destRelativePath: 'cartella.txt' }],
+      })).json();
+      assert.equal(dirSource.errorCount, 1);
+      assert.equal(fs.existsSync(path.join(dst, 'cartella.txt')), false);
+    });
+
+    await test('sovrascrivere non rimpiazza una cartella omonima', async () => {
+      const folder = path.join(dst, 'cartella');
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, 'dentro.txt'), 'dentro');
+
+      const run = await (await post(`${base}/api/execute`, {
+        operation: 'copy', conflictResolution: 'overwrite', destFolder: dst,
+        items: [{ sourceFullPath: path.join(src, 'root.txt'), destRelativePath: 'cartella' }],
+      })).json();
+      assert.equal(run.errorCount, 1);
+      assert.equal(fs.readFileSync(path.join(folder, 'dentro.txt'), 'utf8'), 'dentro');
+    });
+
     await test('registro: copia annullabile elimina solo la copia', async () => {
       const copySrc = path.join(src, 'copia.txt');
       fs.writeFileSync(copySrc, 'copia');
@@ -526,6 +582,8 @@ async function serverTests() {
       assert.equal(undo.restoredCount, 1);
       assert.equal(fs.readFileSync(destFile, 'utf8'), 'old');
       assert.equal(fs.existsSync(backup), false);
+      // La cartella di backup svuotata dal ripristino viene rimossa.
+      assert.equal(fs.existsSync(path.join(dst, '.filemover-backup', id)), false);
     });
 
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -146,6 +146,11 @@ const historyStore = createHistoryStore({
 function resolveInsideBase(baseDir, relativePath) {
   const raw = String(relativePath || '').replace(/\\/g, '/');
   const segments = raw.split('/').filter((s) => s !== '' && s !== '.');
+  if (segments.length === 0) {
+    // Senza nome file la destinazione sarebbe la cartella stessa: la modalità
+    // "rinomina" sposterebbe i file FUORI dalla destinazione scelta.
+    throw new Error('Percorso di destinazione non valido: manca il nome del file');
+  }
   if (segments.some((s) => s === '..' || /^[a-zA-Z]:/.test(s))) {
     throw new Error('Percorso di destinazione non valido: uscita dalla cartella non consentita');
   }
@@ -157,7 +162,25 @@ function resolveInsideBase(baseDir, relativePath) {
   return target;
 }
 
-const server = http.createServer(async (req, res) => {
+// Valori non riconosciuti non devono ricadere su un ramo implicito: con una
+// modalità sconosciuta il file esistente verrebbe sovrascritto senza backup.
+const VALID_OPERATIONS = new Set(['move', 'copy']);
+const VALID_CONFLICT_RESOLUTIONS = new Set(['rename', 'overwrite', 'skip']);
+
+const server = http.createServer((req, res) => {
+  // Un rifiuto non gestito lascerebbe la richiesta appesa (o, con uno stream
+  // di file, farebbe terminare il processo): qui si risponde sempre qualcosa.
+  handleRequest(req, res).catch((err) => {
+    console.error('[FileMover Pro] Errore non gestito:', err);
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    sendJson(res, 500, { error: 'Errore interno del server' });
+  });
+});
+
+async function handleRequest(req, res) {
   // req.url è controllato dal client: una forma assoluta tipo "http://["
   // farebbe lanciare new URL() e ucciderebbe l'intero processo. Base fissa
   // (non l'Host della richiesta) e risposta 400 invece del crash.
@@ -577,13 +600,25 @@ try {
         items = [],
       } = body;
 
-      if (!destFolder) {
+      if (!destFolder || typeof destFolder !== 'string') {
         sendJson(res, 400, { error: 'Cartella di destinazione mancante' });
         return;
       }
 
       if (!Array.isArray(items)) {
         sendJson(res, 400, { error: 'Elenco file non valido' });
+        return;
+      }
+
+      if (!VALID_OPERATIONS.has(operation)) {
+        sendJson(res, 400, { error: 'Operazione non valida: usa "move" oppure "copy"' });
+        return;
+      }
+
+      if (!VALID_CONFLICT_RESOLUTIONS.has(conflictResolution)) {
+        sendJson(res, 400, {
+          error: 'Gestione conflitti non valida: usa "rename", "overwrite" oppure "skip"',
+        });
         return;
       }
 
@@ -615,13 +650,48 @@ try {
         }
         const srcPath = item.sourceFullPath;
 
-        if (!srcPath || !fs.existsSync(srcPath)) {
+        // Il percorso assoluto è obbligatorio: un percorso relativo verrebbe
+        // risolto rispetto alla cartella del server, non a quella dell'utente.
+        if (!srcPath || typeof srcPath !== 'string' || !path.isAbsolute(srcPath)) {
+          errorCount++;
+          results.push({
+            index: i,
+            sourcePath: srcPath,
+            status: 'error',
+            message: `Percorso di origine non valido: ${srcPath}`,
+          });
+          continue;
+        }
+
+        if (!fs.existsSync(srcPath)) {
           errorCount++;
           results.push({
             index: i,
             sourcePath: srcPath,
             status: 'error',
             message: `File di origine non trovato: ${srcPath}`,
+          });
+          continue;
+        }
+
+        try {
+          if (!(await fs.promises.stat(srcPath)).isFile()) {
+            errorCount++;
+            results.push({
+              index: i,
+              sourcePath: srcPath,
+              status: 'error',
+              message: `L'origine non è un file: ${srcPath}`,
+            });
+            continue;
+          }
+        } catch (statErr) {
+          errorCount++;
+          results.push({
+            index: i,
+            sourcePath: srcPath,
+            status: 'error',
+            message: `Impossibile leggere il file di origine: ${statErr.message}`,
           });
           continue;
         }
@@ -661,6 +731,13 @@ try {
                 counter++;
               }
             } else if (conflictResolution === 'overwrite') {
+              // Con "sovrascrivi" una cartella omonima non va rimpiazzata da un
+              // file: si perderebbe la struttura sotto di essa.
+              if ((await fs.promises.stat(targetPath)).isDirectory()) {
+                throw new Error(
+                  'Esiste già una cartella con questo nome: scegli "Rinomina" per conservarla'
+                );
+              }
               // Il file che sta per essere sostituito non deve sparire: senza un
               // backup riuscito l'overwrite viene annullato.
               backupPath = createBackupPath(
@@ -790,11 +867,18 @@ try {
   }
   const candidate = path.join(distRoot, ...requestedRel.split(/[/\\]/).filter(Boolean));
   const insideDist = candidate === distRoot || candidate.startsWith(distRoot + path.sep);
-  let filePath = insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+  const isServedFile = (p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false; // permessi, symlink rotto, percorso sparito
+    }
+  };
+  let filePath = insideDist && isServedFile(candidate)
     ? candidate
     : path.join(__dirname, 'AVVIA_FILEMOVER.html');
 
-  if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+  if (isServedFile(filePath)) {
     const ext = path.extname(filePath).toLowerCase();
     const mimeTypes = {
       '.html': 'text/html; charset=utf-8',
@@ -806,12 +890,31 @@ try {
       '.svg': 'image/svg+xml',
     };
     res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
-    fs.createReadStream(filePath).pipe(res);
+    // Un errore di lettura (file rimosso nel frattempo, permessi) non deve
+    // diventare un evento 'error' non gestito e spegnere il server.
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('File not found');
   }
-});
+}
+
+// Spegnimento pulito: il registro ha scritture differite, vanno completate.
+const shutdown = (signal) => {
+  try {
+    historyStore.flush();
+  } finally {
+    console.log(`[FileMover Pro] Server arrestato (${signal})`);
+    process.exit(0);
+  }
+};
+process.on('exit', () => historyStore.flush());
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 server.listen(Number(PORT), HOST, () => {
   console.log(`[FileMover Pro] Server locale pronto su http://${HOST}:${PORT}`);
