@@ -137,6 +137,13 @@ export interface ExecutionProgress {
   logs: ExecutionLogEntry[];
 }
 
+export interface PreflightStatus {
+  writable: boolean;
+  freeBytes: number | null;
+  enoughSpace: boolean | null;
+  destExists: boolean;
+}
+
 export interface ExecutionHistoryEntry {
   id: string;
   createdAt: string;

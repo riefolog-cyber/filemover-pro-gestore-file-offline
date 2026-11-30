@@ -373,6 +373,22 @@ async function serverTests() {
       assert.equal(limited.totalFiles, 1);
     });
 
+    await test('preflight segnala scrivibilità e spazio', async () => {
+      const res = await (await post(`${base}/api/preflight`, {
+        destFolder: tmp, paths: [], totalSize: 10,
+      })).json();
+      assert.equal(res.writable, true);
+      assert.equal(res.destExists, true);
+      assert.ok(res.freeBytes === null || typeof res.freeBytes === 'number');
+
+      const huge = await (await post(`${base}/api/preflight`, {
+        destFolder: tmp, paths: [], totalSize: 1e15,
+      })).json();
+      if (typeof huge.freeBytes === 'number') {
+        assert.equal(huge.enoughSpace, false);
+      }
+    });
+
     await test('conflitto risolto con suffisso progressivo', async () => {
       const body = { operation: 'copy', conflictResolution: 'rename', destFolder: dst,
         items: [{ sourceFullPath: path.join(src, 'root.txt'), destRelativePath: 'root.txt' }] };
@@ -486,6 +502,30 @@ async function serverTests() {
 
       const stale = await post(`${base}/api/undo`, { executionId: 'test-copy-undo' });
       assert.equal(stale.status, 409);
+    });
+
+    await test('sovrascrittura: file precedente salvato e ripristinabile', async () => {
+      const destFile = path.join(dst, 'old.txt');
+      fs.writeFileSync(destFile, 'old');
+      const newFile = path.join(src, 'new.txt');
+      fs.writeFileSync(newFile, 'new');
+      const id = 'test-backup';
+
+      const run = await (await post(`${base}/api/execute`, {
+        executionId: id, operation: 'copy', conflictResolution: 'overwrite', destFolder: dst,
+        items: [{ sourceFullPath: newFile, destRelativePath: 'old.txt' }],
+      })).json();
+      assert.equal(run.successCount, 1, JSON.stringify(run.results));
+      assert.equal(fs.readFileSync(destFile, 'utf8'), 'new');
+
+      const backup = path.join(dst, '.filemover-backup', id, 'old.txt');
+      assert.equal(fs.readFileSync(backup, 'utf8'), 'old');
+
+      const undo = await (await post(`${base}/api/undo`, { executionId: id })).json();
+      assert.equal(undo.errorCount, 0, JSON.stringify(undo.results));
+      assert.equal(undo.restoredCount, 1);
+      assert.equal(fs.readFileSync(destFile, 'utf8'), 'old');
+      assert.equal(fs.existsSync(backup), false);
     });
 
     fs.rmSync(tmp, { recursive: true, force: true });

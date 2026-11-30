@@ -16,6 +16,13 @@ import os from 'node:os';
 import { exec } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHistoryStore } from './historyStore.js';
+import {
+  checkDestinationWritable,
+  createBackupPath,
+  getFreeBytes,
+  moveToBackup,
+  restoreFromBackup,
+} from './fileSafety.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -485,7 +492,7 @@ try {
   if (pathname === '/api/preflight' && req.method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const { destFolder, paths } = body || {};
+      const { destFolder, paths, totalSize } = body || {};
       if (!destFolder || typeof destFolder !== 'string') {
         sendJson(res, 400, { error: 'Cartella di destinazione mancante' });
         return;
@@ -506,7 +513,26 @@ try {
         if (fs.existsSync(target)) conflicts.push(rel);
       }
 
-      sendJson(res, 200, { destFolder: resolvedDest, conflicts });
+      // Scrivibilità reale e spazio libero: evita di scoprire un disco pieno
+      // o una cartella in sola lettura dopo centinaia di file.
+      const [writable, freeBytes] = await Promise.all([
+        checkDestinationWritable(resolvedDest),
+        getFreeBytes(resolvedDest),
+      ]);
+      const requestedSize = Number(totalSize);
+      const enoughSpace =
+        Number.isFinite(requestedSize) && requestedSize > 0 && freeBytes !== null
+          ? freeBytes >= requestedSize
+          : null;
+
+      sendJson(res, 200, {
+        destFolder: resolvedDest,
+        conflicts,
+        destExists: fs.existsSync(resolvedDest),
+        writable,
+        freeBytes,
+        enoughSpace,
+      });
       return;
     } catch (err) {
       sendJson(res, 500, { error: err.message });
@@ -600,9 +626,12 @@ try {
           continue;
         }
 
+        let backupPath = null;
+        let targetPathForRollback = null;
         try {
           // Il percorso relativo resta obbligatoriamente dentro la cartella di destinazione
           let targetPath = resolveInsideBase(resolvedDest, item.destRelativePath);
+          targetPathForRollback = targetPath;
           const targetDir = path.dirname(targetPath);
 
           if (!fs.existsSync(targetDir)) {
@@ -631,6 +660,21 @@ try {
                 targetPath = path.join(targetDir, `${baseName} (${counter})${ext}`);
                 counter++;
               }
+            } else if (conflictResolution === 'overwrite') {
+              // Il file che sta per essere sostituito non deve sparire: senza un
+              // backup riuscito l'overwrite viene annullato.
+              backupPath = createBackupPath(
+                resolvedDest,
+                executionId,
+                path.relative(resolvedDest, targetPath)
+              );
+              try {
+                await moveToBackup(targetPath, backupPath, copyVerified);
+              } catch (backupErr) {
+                throw new Error(
+                  `Impossibile salvare il file esistente prima di sovrascriverlo: ${backupErr.message}`
+                );
+              }
             }
           }
 
@@ -643,17 +687,10 @@ try {
               try {
                 await fs.promises.unlink(srcPath);
               } catch (unlinkErr) {
-                // Non dichiarare successo se l'originale è ancora lì: l'utente
-                // deve sapere che la copia è riuscita ma lo spostamento no.
-                errorCount++;
-                results.push({
-                  index: i,
-                  sourcePath: srcPath,
-                  destPath: targetPath,
-                  status: 'error',
-                  message: `Copia riuscita ma rimozione originale fallita: ${unlinkErr.message}`,
-                });
-                continue;
+                // Non dichiarare successo se l'originale è ancora lì.
+                throw new Error(
+                  `Copia riuscita ma rimozione originale fallita: ${unlinkErr.message}`
+                );
               }
             }
           } else {
@@ -665,16 +702,30 @@ try {
             index: i,
             sourcePath: srcPath,
             destPath: targetPath,
+            backupPath: backupPath || null,
             status: 'success',
             message: `${operation === 'move' ? 'Spostato' : 'Copiato'} fisicamente su disco in: ${targetPath}`,
           });
         } catch (itemErr) {
+          let rollbackNote = '';
+          if (backupPath && targetPathForRollback) {
+            try {
+              const restored = await restoreFromBackup(
+                backupPath,
+                targetPathForRollback,
+                copyVerified
+              );
+              if (restored) rollbackNote = ' File precedente ripristinato.';
+            } catch {
+              rollbackNote = ` ATTENZIONE: file precedente conservato in ${backupPath}.`;
+            }
+          }
           errorCount++;
           results.push({
             index: i,
             sourcePath: srcPath,
             status: 'error',
-            message: `Errore: ${itemErr.message}`,
+            message: `Errore: ${itemErr.message}.${rollbackNote}`,
           });
         }
       }
@@ -690,6 +741,7 @@ try {
             destPath: result.destPath,
             size: stat.size,
             mtimeMs: stat.mtimeMs,
+            backupPath: result.backupPath || null,
           });
         } catch {
           undoableItems.push({
@@ -697,6 +749,7 @@ try {
             destPath: result.destPath,
             size: null,
             mtimeMs: null,
+            backupPath: result.backupPath || null,
           });
         }
       }

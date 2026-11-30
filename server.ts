@@ -18,6 +18,13 @@ import os from 'os';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { createHistoryStore } from './historyStore.js';
+import {
+  checkDestinationWritable,
+  createBackupPath,
+  getFreeBytes,
+  moveToBackup,
+  restoreFromBackup,
+} from './fileSafety.js';
 
 const execAsync = promisify(exec);
 const isProd = process.env.NODE_ENV === 'production';
@@ -468,7 +475,11 @@ try {
   // API 3b: quali destinazioni pianificate esistono già sul disco
   app.post('/api/preflight', async (req, res) => {
     try {
-      const { destFolder, paths } = req.body as { destFolder?: string; paths?: string[] };
+      const { destFolder, paths, totalSize } = req.body as {
+        destFolder?: string;
+        paths?: string[];
+        totalSize?: number;
+      };
       if (!destFolder || typeof destFolder !== 'string') {
         return res.status(400).json({ error: 'Cartella di destinazione mancante' });
       }
@@ -488,7 +499,26 @@ try {
         if (fs.existsSync(target)) conflicts.push(rel);
       }
 
-      res.json({ destFolder: resolvedDest, conflicts });
+      // Scrivibilità reale e spazio libero: evita di scoprire un disco pieno
+      // o una cartella in sola lettura dopo centinaia di file.
+      const [writable, freeBytes] = await Promise.all([
+        checkDestinationWritable(resolvedDest),
+        getFreeBytes(resolvedDest),
+      ]);
+      const requestedSize = Number(totalSize);
+      const enoughSpace =
+        Number.isFinite(requestedSize) && requestedSize > 0 && freeBytes !== null
+          ? freeBytes >= requestedSize
+          : null;
+
+      res.json({
+        destFolder: resolvedDest,
+        conflicts,
+        destExists: fs.existsSync(resolvedDest),
+        writable,
+        freeBytes,
+        enoughSpace,
+      });
     } catch (err) {
       console.error('preflight error:', err);
       res.status(500).json({ error: (err as Error).message });
@@ -594,9 +624,12 @@ try {
           continue;
         }
 
+        let backupPath: string | null = null;
+        let targetPathForRollback: string | null = null;
         try {
           // Il percorso relativo resta obbligatoriamente dentro la cartella di destinazione
           let targetPath = resolveInsideBase(resolvedDest, item.destRelativePath);
+          targetPathForRollback = targetPath;
           const targetDir = path.dirname(targetPath);
 
           // Create target subdirectories if necessary
@@ -627,8 +660,21 @@ try {
                 targetPath = path.join(targetDir, `${baseName} (${counter})${ext}`);
                 counter++;
               }
+            } else if (conflictResolution === 'overwrite') {
+              // Senza un backup riuscito l'overwrite viene annullato.
+              backupPath = createBackupPath(
+                resolvedDest,
+                executionId,
+                path.relative(resolvedDest, targetPath)
+              );
+              try {
+                await moveToBackup(targetPath, backupPath, copyVerified);
+              } catch (backupErr) {
+                throw new Error(
+                  `Impossibile salvare il file esistente prima di sovrascriverlo: ${(backupErr as Error).message}`
+                );
+              }
             }
-            // If overwrite, it will proceed to write over targetPath
           }
 
           // Perform operation
@@ -642,17 +688,10 @@ try {
               try {
                 await fs.promises.unlink(srcPath);
               } catch (unlinkErr) {
-                // Non dichiarare successo se l'originale è ancora lì: l'utente
-                // deve sapere che la copia è riuscita ma lo spostamento no.
-                errorCount++;
-                results.push({
-                  index: i,
-                  sourcePath: srcPath,
-                  destPath: targetPath,
-                  status: 'error',
-                  message: `Copia riuscita ma rimozione originale fallita: ${(unlinkErr as Error).message}`,
-                });
-                continue;
+                // Non dichiarare successo se l'originale è ancora lì.
+                throw new Error(
+                  `Copia riuscita ma rimozione originale fallita: ${(unlinkErr as Error).message}`
+                );
               }
             }
           } else {
@@ -665,16 +704,30 @@ try {
             index: i,
             sourcePath: srcPath,
             destPath: targetPath,
+            backupPath,
             status: 'success',
             message: `${operation === 'move' ? 'Spostato' : 'Copiato'} fisicamente su disco in: ${targetPath}`,
           });
         } catch (itemErr) {
+          let rollbackNote = '';
+          if (backupPath && targetPathForRollback) {
+            try {
+              const restored = await restoreFromBackup(
+                backupPath,
+                targetPathForRollback,
+                copyVerified
+              );
+              if (restored) rollbackNote = ' File precedente ripristinato.';
+            } catch {
+              rollbackNote = ` ATTENZIONE: file precedente conservato in ${backupPath}.`;
+            }
+          }
           errorCount++;
           results.push({
             index: i,
             sourcePath: srcPath,
             status: 'error',
-            message: `Errore durante operazione: ${(itemErr as Error).message}`,
+            message: `Errore durante operazione: ${(itemErr as Error).message}.${rollbackNote}`,
           });
         }
       }
@@ -685,6 +738,7 @@ try {
         destPath: string;
         size: number | null;
         mtimeMs: number | null;
+        backupPath: string | null;
       }> = [];
       for (const result of results) {
         if (result.status !== 'success' || !result.destPath) continue;
@@ -695,6 +749,7 @@ try {
             destPath: result.destPath,
             size: stat.size,
             mtimeMs: stat.mtimeMs,
+            backupPath: result.backupPath || null,
           });
         } catch {
           undoableItems.push({
@@ -702,6 +757,7 @@ try {
             destPath: result.destPath,
             size: null,
             mtimeMs: null,
+            backupPath: result.backupPath || null,
           });
         }
       }

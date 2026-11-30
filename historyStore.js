@@ -8,11 +8,13 @@
  *
  * Per ogni esecuzione vengono salvati solo i file scritti davvero, con
  * dimensione e mtime di destinazione: l'annullamento di una copia elimina il
- * file solo se non è stato modificato dopo l'operazione.
+ * file solo se non è stato modificato dopo l'operazione. Se un file esistente
+ * era stato sovrascritto, il backup viene ripristinato.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { restoreFromBackup } from './fileSafety.js';
 
 const VERSION = 1;
 
@@ -104,6 +106,7 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
         destPath: item.destPath,
         size: typeof item.size === 'number' ? item.size : null,
         mtimeMs: typeof item.mtimeMs === 'number' ? item.mtimeMs : null,
+        backupPath: typeof item.backupPath === 'string' ? item.backupPath : null,
       });
     }
 
@@ -151,50 +154,72 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
     let errorCount = 0;
 
     for (const item of [...entry.items].reverse()) {
+      const backupPath =
+        typeof item.backupPath === 'string' && fs.existsSync(item.backupPath)
+          ? item.backupPath
+          : null;
       try {
         if (entry.operation === 'move') {
-          const destExists = fs.existsSync(item.destPath);
-          if (!destExists) {
-            if (fs.existsSync(item.sourcePath)) {
-              skippedCount++;
-              results.push({
-                sourcePath: item.sourcePath,
-                destPath: item.destPath,
-                status: 'skipped',
-                message: 'File già presente nella cartella di origine',
-              });
-              continue;
+          let status = 'skipped';
+          let message = '';
+
+          if (fs.existsSync(item.destPath)) {
+            const target = freeRestorePath(item.sourcePath);
+            await fs.promises.mkdir(path.dirname(target), { recursive: true });
+            try {
+              await fs.promises.rename(item.destPath, target);
+            } catch {
+              // Dischi diversi: copia verificata e solo dopo la rimozione.
+              await copyVerified(item.destPath, target);
+              await fs.promises.unlink(item.destPath);
             }
+            restoredCount++;
+            status = 'restored';
+            message =
+              target === item.sourcePath
+                ? 'Ripristinato nella posizione originale'
+                : `Ripristinato come ${path.basename(target)} (nome già occupato)`;
+          } else if (fs.existsSync(item.sourcePath)) {
+            skippedCount++;
+            message = 'File già presente nella cartella di origine';
+          } else if (!backupPath) {
             throw new Error('File non trovato né in origine né in destinazione');
           }
 
-          const target = freeRestorePath(item.sourcePath);
-          await fs.promises.mkdir(path.dirname(target), { recursive: true });
-          try {
-            await fs.promises.rename(item.destPath, target);
-          } catch {
-            // Dischi diversi: copia verificata e solo dopo la rimozione.
-            await copyVerified(item.destPath, target);
-            await fs.promises.unlink(item.destPath);
+          if (backupPath) {
+            const target = fs.existsSync(item.destPath)
+              ? freeRestorePath(item.destPath)
+              : item.destPath;
+            await restoreFromBackup(backupPath, target, copyVerified);
+            restoredCount++;
+            status = 'restored';
+            message += `${message ? '; ' : ''}file precedente ripristinato${
+              target === item.destPath ? '' : ` come ${path.basename(target)}`
+            }`;
           }
-          restoredCount++;
+
           results.push({
             sourcePath: item.sourcePath,
             destPath: item.destPath,
-            status: 'restored',
-            message:
-              target === item.sourcePath
-                ? 'Ripristinato nella posizione originale'
-                : `Ripristinato come ${path.basename(target)} (nome già occupato)`,
+            status,
+            message,
           });
         } else {
           if (!fs.existsSync(item.destPath)) {
             skippedCount++;
+            let message = 'Copia già assente: nulla da eliminare';
+            let status = 'skipped';
+            if (backupPath) {
+              await restoreFromBackup(backupPath, item.destPath, copyVerified);
+              restoredCount++;
+              status = 'restored';
+              message += '; file precedente ripristinato';
+            }
             results.push({
               sourcePath: item.sourcePath,
               destPath: item.destPath,
-              status: 'skipped',
-              message: 'Copia già assente: nulla da eliminare',
+              status,
+              message,
             });
             continue;
           }
@@ -213,18 +238,26 @@ export function createHistoryStore({ filePath, maxExecutions = 20, copyVerified 
               sourcePath: item.sourcePath,
               destPath: item.destPath,
               status: 'skipped',
-              message: 'File modificato dopo la copia: non eliminato',
+              message: `File modificato dopo la copia: non eliminato${
+                backupPath ? `; file precedente conservato in ${backupPath}` : ''
+              }`,
             });
             continue;
           }
 
           await fs.promises.unlink(item.destPath);
           removedCount++;
+          let message = 'Copia eliminata';
+          if (backupPath) {
+            await restoreFromBackup(backupPath, item.destPath, copyVerified);
+            restoredCount++;
+            message += '; file precedente ripristinato';
+          }
           results.push({
             sourcePath: item.sourcePath,
             destPath: item.destPath,
             status: 'removed',
-            message: 'Copia eliminata',
+            message,
           });
         }
       } catch (err) {

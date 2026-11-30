@@ -23,6 +23,7 @@ import {
   FolderSource,
   ServerStatus,
   ExecutionHistoryEntry,
+  PreflightStatus,
   UndoExecutionResponse,
 } from './types/fileMover';
 import {
@@ -31,6 +32,7 @@ import {
   evaluateFileFilter,
   exportMovedZip,
   findExistingNativeDestinations,
+  formatBytes,
   getOrCreateDirectoryHandle,
   isActionableFile,
   parseWebkitFileList,
@@ -94,6 +96,12 @@ const folderNameFromPath = (fullPath: string) => {
   return parts[parts.length - 1] || fullPath;
 };
 
+const DEST_NOT_WRITABLE_MESSAGE =
+  "La cartella di destinazione non è scrivibile (permessi insufficienti o unità non disponibile). Scegli un'altra cartella.";
+
+const spaceMessage = (freeBytes: number, neededBytes: number) =>
+  `Spazio libero insufficiente: servono ${formatBytes(neededBytes)} ma nella destinazione restano ${formatBytes(freeBytes)}.`;
+
 const EMPTY_PROGRESS: ExecutionProgress = {
   total: 0,
   completed: 0,
@@ -120,6 +128,8 @@ export default function App() {
   const [executionBlockedReason, setExecutionBlockedReason] = useState<string | null>(null);
   // Destinazioni che esistono già sul disco (percorso relativo, minuscolo)
   const [diskConflicts, setDiskConflicts] = useState<Set<string>>(new Set());
+  // Scrivibilità e spazio libero della destinazione (solo server locale)
+  const [diskStatus, setDiskStatus] = useState<PreflightStatus | null>(null);
   // Dopo un'esecuzione la destinazione è cambiata: forza un nuovo preflight
   // anche se l'elenco dei percorsi pianificati è identico al precedente.
   const [conflictRefresh, setConflictRefresh] = useState(0);
@@ -213,6 +223,7 @@ export default function App() {
     setSettings(DEFAULT_SETTINGS);
     setNativeErrorNotice(null);
     setDiskConflicts(new Set());
+    setDiskStatus(null);
     setConflictRefresh((n) => n + 1);
     setExecutionBlockedReason(null);
     setHistoryNotice(null);
@@ -250,8 +261,6 @@ export default function App() {
   useEffect(() => {
     setExecutionBlockedReason(null);
   }, [destination.handle, destination.fullPath, destination.name]);
-
-  const blockingIssue = executionBlockedReason ?? executionPlan.issue;
 
   // Scan folder on disk via local server
   const loadFolderFromDisk = async (folderPath: string) => {
@@ -513,6 +522,32 @@ export default function App() {
     });
   }, [rawFiles, criteria, destination.name, settings, diskConflicts]);
 
+  const totalSizeToExecute = useMemo(
+    () => processedFiles.filter(isActionableFile).reduce((acc, f) => acc + f.size, 0),
+    [processedFiles]
+  );
+
+  const freeBytes = diskStatus?.freeBytes;
+  const insufficientSpace =
+    diskStatus?.enoughSpace === false &&
+    typeof freeBytes === 'number' &&
+    totalSizeToExecute > 0;
+  const diskSpaceMessage =
+    insufficientSpace && typeof freeBytes === 'number'
+      ? spaceMessage(freeBytes, totalSizeToExecute)
+      : null;
+  const diskBlockingIssue =
+    diskStatus && diskStatus.writable === false
+      ? DEST_NOT_WRITABLE_MESSAGE
+      : settings.operation === 'copy'
+        ? diskSpaceMessage
+        : null;
+  const blockingIssue = executionBlockedReason ?? executionPlan.issue ?? diskBlockingIssue;
+  const diskWarning =
+    settings.operation === 'move' && diskSpaceMessage
+      ? `${diskSpaceMessage} Se i file restano sullo stesso disco lo spostamento può comunque riuscire.`
+      : null;
+
   // Percorsi relativi delle destinazioni pianificate (prima dei conflitti),
   // per il controllo sul disco. Usare il nome finale sarebbe instabile: se
   // "A.pdf" diventa "A (1).pdf", il preflight deve continuare a chiedere "A.pdf".
@@ -545,6 +580,7 @@ export default function App() {
 
     if ((!serverMode && !nativeMode) || preflightPaths.length === 0) {
       setDiskConflicts(new Set<string>());
+      setDiskStatus(null);
       return;
     }
 
@@ -555,21 +591,35 @@ export default function App() {
           const res = await fetch('/api/preflight', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ destFolder: destination.fullPath, paths: preflightPaths }),
+            body: JSON.stringify({
+              destFolder: destination.fullPath,
+              paths: preflightPaths,
+              totalSize: totalSizeToExecute,
+            }),
           });
           const data = await res.json();
           if (!cancelled && res.ok && Array.isArray(data.conflicts)) {
             setDiskConflicts(new Set(data.conflicts.map((p: string) => p.toLowerCase())));
+            setDiskStatus({
+              writable: data.writable !== false,
+              freeBytes: typeof data.freeBytes === 'number' ? data.freeBytes : null,
+              enoughSpace: typeof data.enoughSpace === 'boolean' ? data.enoughSpace : null,
+              destExists: !!data.destExists,
+            });
           }
         } else if (destination.handle) {
           const conflicts = await findExistingNativeDestinations(
             destination.handle,
             preflightPaths
           );
-          if (!cancelled) setDiskConflicts(conflicts);
+          if (!cancelled) {
+            setDiskConflicts(conflicts);
+            setDiskStatus(null);
+          }
         }
       } catch {
         // Controllo best-effort: senza risposta resta la stima del client
+        if (!cancelled) setDiskStatus(null);
       }
     }, 400);
 
@@ -585,6 +635,7 @@ export default function App() {
     destination.handle,
     settings.conflictResolution,
     preflightPathsKey,
+    totalSizeToExecute,
     conflictRefresh,
   ]);
 
@@ -1031,6 +1082,7 @@ export default function App() {
           onExecute={handleExecuteOperation}
           isExecuting={isExecuting}
           blockingIssue={blockingIssue}
+          diskWarning={diskWarning}
         />
 
         {/* 5. REGISTRO PERSISTENTE E ANNULLAMENTO */}

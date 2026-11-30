@@ -36,6 +36,7 @@ interface PreviewSectionProps {
   onExecute: () => void;
   isExecuting: boolean;
   blockingIssue?: string | null;
+  diskWarning?: string | null;
 }
 
 function getFileIcon(ext: string) {
@@ -70,6 +71,7 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
   onExecute,
   isExecuting,
   blockingIssue = null,
+  diskWarning = null,
 }) => {
   const [tab, setTab] = useState<'selected' | 'excluded' | 'all'>('selected');
   const [searchQuery, setSearchQuery] = useState('');
@@ -208,6 +210,13 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
         <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/40 rounded-lg p-3 text-xs text-rose-900 dark:text-rose-200 flex items-start gap-2 shadow-sm">
           <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
           <span>{blockingIssue}</span>
+        </div>
+      )}
+
+      {diskWarning && !blockingIssue && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 rounded-lg p-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2 shadow-sm">
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <span>{diskWarning}</span>
         </div>
       )}
 
